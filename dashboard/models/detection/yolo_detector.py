@@ -15,6 +15,12 @@ from dashboard.utils.app_config import SETTINGS
 from dashboard.utils.paths import get_resource_path
 
 
+def normalize_specialist_label(label):
+    label = str(label).strip().casefold().replace(' ', '_').replace('-', '_')
+    return {'z_accident': 'accident', 'ambulance': 'emergency_vehicle',
+            'z_jaywalker': 'jaywalker', 'z_tricycle': 'tricycle'}.get(label, label)
+
+
 def has_vehicle_context(accident, vehicles):
     """Reject isolated accident boxes on captions/background without a vehicle.
 
@@ -34,14 +40,14 @@ def has_vehicle_context(accident, vehicles):
 class YOLODetector:
     """Use custom local traffic classes alongside pretrained YOLOv8 classes."""
 
-    def __init__(self, model_name: str = 'Model.pt', *, sources=None, image_size=None, include_violations=True):
+    def __init__(self, model_name: str = None, *, sources=None, image_size=None, include_violations=True):
         self.logger = logging.getLogger(__name__)
         self.pretrained_model = None
         self.custom_model = None
         self.accident_model = None
         self.pretrained_model_name = 'yolov8n.pt'
-        self.custom_model_name = model_name
-        self.accident_model_name = SETTINGS.get('accident_model_file', 'Model.pt')
+        self.custom_model_name = model_name or SETTINGS.get('emergency_model_file', 'mopt-model.pt')
+        self.accident_model_name = SETTINGS.get('accident_model_file', 'mopt-model.pt')
         self.confidence_threshold = SETTINGS.get('vehicle_confidence', 0.18)
         self.sources = sources or ('pretrained', 'custom')
         self.image_size = image_size
@@ -78,14 +84,14 @@ class YOLODetector:
                 if not path.is_file():
                     raise FileNotFoundError(path)
                 network = YOLO(str(path))
+                names = network.names.values() if isinstance(network.names, dict) else network.names
+                labels = {normalize_specialist_label(n) for n in names}
                 if source == 'accident':
-                    names = network.names.values() if isinstance(network.names, dict) else network.names
-                    if network.task != 'detect' or not any(str(n).strip().casefold() == 'accident' for n in names):
+                    if network.task != 'detect' or 'accident' not in labels:
                         raise ValueError('Accident checkpoint must be a detection model with an accident class')
                 if source == 'custom':
-                    labels = {str(n).strip().lower().replace(' ', '_') for n in network.names.values()}
-                    if not {'accident', 'emergency_vehicle'} <= labels:
-                        raise ValueError('Model.pt must contain accident and emergency vehicle classes')
+                    if network.task != 'detect' or not {'emergency_vehicle', 'accident'} <= labels:
+                        raise ValueError('Specialist checkpoint must contain emergency vehicle and accident detection classes')
                 network.to(self.device)
                 setattr(self, f'{source}_model', network)
                 self.logger.info('Loaded %s on %s; classes: %s', name, self.device, network.names)
@@ -101,19 +107,28 @@ class YOLODetector:
         # before the independent accident threshold is applied below.
         prediction_threshold = (SETTINGS.get('accident_model_confidence', .3)
                                 if source == 'accident' else self.confidence_threshold)
-        if source == 'custom' and getattr(self, 'include_violations', False):
-            prediction_threshold = min(prediction_threshold, SETTINGS.get('accident_model_confidence', .3))
+        if source == 'custom':
+            prediction_threshold = min(SETTINGS.get('yolo_emergency_confidence', .5),
+                                       SETTINGS.get('accident_model_confidence', .3))
+        specialist_options = {}
+        if source in ('custom', 'accident'):
+            target_labels = {'accident', 'emergency_vehicle'} if source == 'custom' else {'accident'}
+            names = network.names.items() if isinstance(network.names, dict) else enumerate(network.names)
+            # Filter before YOLO's max_det limit, so ordinary traffic boxes
+            # cannot use up the specialist's detection budget in crowded scenes.
+            specialist_options['classes'] = [int(index) for index, label in names
+                                             if normalize_specialist_label(label) in target_labels]
         results = network(
             frame, verbose=False, imgsz=getattr(self, 'image_size', None) or SETTINGS.get('yolo_image_size', 640),
-            conf=prediction_threshold, device=self.device,
+            conf=prediction_threshold, device=self.device, **specialist_options,
         )
         detections = []
         raw_accident_scores = []
         if not results or results[0].boxes is None:
             return detections
         height, width = frame.shape[:2]
-        # Model.pt must never label ordinary vehicles. Its training classes
-        # overlap COCO and previously produced false car boxes on pedestrians.
+        # Specialist checkpoints must never label ordinary vehicles. Their
+        # training classes overlap COCO; vehicle inference stays independent.
         allowed = ({'emergency_vehicle', 'possible_accident'} if source == 'custom' else
                    {'possible_accident'} if source == 'accident' else
                    {'car', 'bus', 'truck', 'motorcycle', 'bicycle'})
@@ -122,9 +137,7 @@ class YOLODetector:
             confidence = float(box.conf[0])
             class_id = int(box.cls[0])
             class_name = names.get(class_id) if isinstance(names, dict) else names[class_id]
-            label = str(class_name).strip().lower().replace(' ', '_').replace('-', '_')
-            class_name = {'z_tricycle': 'tricycle', 'z_accident': 'accident',
-                          'z_jaywalker': 'jaywalker'}.get(label, label)
+            class_name = normalize_specialist_label(class_name)
             if source == 'accident' or class_name in ('accident', 'jaywalker'):
                 # The supplied checkpoint also predicts vehicles and jaywalkers.
                 # Only its accident class may enter incident confirmation.
@@ -140,7 +153,7 @@ class YOLODetector:
             if class_name == 'possible_jaywalking':
                 threshold = SETTINGS.get('jaywalking_confidence', .65)
             if class_name == 'emergency_vehicle':
-                threshold = max(threshold, SETTINGS.get('yolo_emergency_confidence', 0.5))
+                threshold = SETTINGS.get('yolo_emergency_confidence', 0.5)
             if class_name not in allowed or not math.isfinite(confidence) or confidence < threshold:
                 continue
             coords = [float(value) for value in box.xyxy[0]]

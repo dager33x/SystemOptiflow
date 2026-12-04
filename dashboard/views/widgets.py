@@ -10,8 +10,7 @@ from PySide6.QtWidgets import (
     QSpinBox, QCheckBox, QVBoxLayout, QHBoxLayout, QGridLayout, QInputDialog, QSizePolicy,
 )
 
-from dashboard.models.dashboard import DIRECTIONS, active_detections, live_detections
-from dashboard.services.accident_display import AccidentEvidenceDisplay
+from dashboard.models.dashboard import DIRECTIONS, active_detections, live_detections, accident_detections
 from dashboard.models.stop_line import StopLine
 from dashboard.models.detection.vehicle_classes import count_queue_vehicles
 from dashboard.services.video_sources import is_video_source
@@ -36,10 +35,30 @@ QCheckBox::indicator:checked { background: #34d399; border-color: #34d399; }
 '''
 
 
+class CameraStatusLabel(QLabel):
+    """Keep changing analysis messages from resizing the camera grid."""
+
+    def __init__(self, text):
+        super().__init__(text)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+    def setText(self, text):
+        super().setText(text)
+        self.setToolTip(text)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setPen(self.palette().windowText().color())
+        text = self.fontMetrics().elidedText(
+            self.text(), Qt.TextElideMode.ElideRight, self.contentsRect().width())
+        painter.drawText(self.contentsRect(), Qt.AlignmentFlag.AlignVCenter, text)
+
+
 class VideoCanvas(QWidget):
     def __init__(self):
         super().__init__()
         self.setMinimumSize(230, 130)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.image = QImage()
         self.token = None
         self.detections = ()
@@ -52,7 +71,6 @@ class VideoCanvas(QWidget):
         self.live_detections = self.evidence_detections = ()
         self.evidence_token = None
         self._evidence_frame = QImage()
-        self.accident_display = AccidentEvidenceDisplay()
 
     def present(self, lane, now, show_boxes):
         self.stop_line = lane.stop_line if lane.source != 'simulation' else None
@@ -67,28 +85,17 @@ class VideoCanvas(QWidget):
             self.message = lane.status if packet is None else 'No fresh frames'
             self.detections = ()
         else:
-            evidence_packet = self.accident_display.present(lane, now) if show_boxes else None
-            learned = evidence_packet.detections if evidence_packet is not None else ()
             traffic = ()
             if show_boxes and lane.source != 'simulation':
                 traffic = live_detections(lane, now)
                 if lane.live_result is None and lane.result is not None and now-lane.result.captured_at <= .5:
-                    traffic = tuple(d for d in active_detections(lane, now)
-                                    if d.get('class_name') not in ('possible_accident', 'possible_jaywalking'))
+                    traffic = active_detections(lane, now)
+                # Render specialist detections directly on the camera view.
+                urgent = tuple(d for d in active_detections(lane, now)
+                               if d.get('class_name') == 'emergency_vehicle')
+                traffic = tuple(d for d in traffic if d.get('class_name') != 'emergency_vehicle') + urgent
+                traffic += accident_detections(lane, now)
             self.live_detections = traffic
-            if learned:
-                self.evidence_detections = learned
-            if evidence_packet is not None and self.evidence_detections and evidence_packet.frame is not None:
-                # Preserve continuous live video. Delayed boxes belong to an
-                # evidence inset, never a replacement for the camera frame.
-                evidence_token = (evidence_packet.generation, evidence_packet.sequence, id(evidence_packet))
-                if evidence_token != self.evidence_token:
-                    evidence = evidence_packet.frame
-                    h, w = evidence.shape[:2]
-                    self._evidence_frame = QImage(evidence.data, w, h, evidence.strides[0], QImage.Format.Format_BGR888).copy()
-                    self.evidence_token = evidence_token
-                self.evidence_image = self._evidence_frame
-                self.evidence_age = now-evidence_packet.captured_at
             token = (packet.generation, packet.sequence)
             if token != self.token:
                 frame = packet.frame
@@ -108,12 +115,10 @@ class VideoCanvas(QWidget):
             painter.setPen(QColor('#93a5bb'))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.message)
             return
-        # Fill the viewport without stretching vehicles. Center-crop excess
-        # image edges and use the same transform for every camera overlay.
-        # Portrait clips must retain the full road scene: filling a landscape
-        # card would otherwise cut off vehicles near the top of the image.
-        scale_fn = min if self.image.height() > self.image.width() else max
-        scale = scale_fn(self.width() / self.image.width(), self.height() / self.image.height())
+        # Fit every source into the existing viewport. Webcams are often 4:3;
+        # cropping them to fill a wide card hides the road and stop line.
+        # The same transform keeps detections aligned with the full frame.
+        scale = min(self.width() / self.image.width(), self.height() / self.image.height())
         width, height = self.image.width() * scale, self.image.height() * scale
         x, y = (self.width() - width) / 2, (self.height() - height) / 2
         painter.drawImage(QRectF(x, y, width, height), self.image)
@@ -153,26 +158,10 @@ class VideoCanvas(QWidget):
                 painter.drawText(int(label_x+6), int(label_y+metrics.ascent()+3), label)
         painter.save()
         self._draw_boxes(painter, self.live_detections, x, y, scale)
-        if not self.evidence_image.isNull():
-            scale = min(min(240, self.width()*.4)/self.evidence_image.width(),
-                        self.height()*.4/self.evidence_image.height())
-            width, height = self.evidence_image.width()*scale, self.evidence_image.height()*scale
-            x, y = self.width()-width-8, self.height()-height-32
-            inset = QRectF(x, y, width, height)
-            painter.fillRect(inset.adjusted(-2, -2, 2, 2), QColor('#ffb347'))
-            painter.drawImage(inset, self.evidence_image)
-            painter.setClipRect(inset)
-            self._draw_boxes(painter, self.evidence_detections, x, y, scale)
         painter.restore()
-        if self.evidence_age is not None:
-            label = f'Possible accident • {self.evidence_age:.1f}s ago'
-            metrics = painter.fontMetrics()
-            painter.fillRect(QRectF(4, self.height()-metrics.height()-12,
-                                    metrics.horizontalAdvance(label)+12, metrics.height()+8), QColor('#070d15'))
-            painter.setPen(QColor('#ffb347'))
-            painter.drawText(10, self.height()-8, label)
 
-    def _draw_boxes(self, painter, detections, x, y, scale):
+    def _draw_boxes(self, painter, detections, x, y, scale, bounds=None):
+        bounds = QRectF(self.rect()) if bounds is None else bounds
         for det in detections:
             accident = det['class_name'] == 'possible_accident'
             emergency = det['class_name'] == 'emergency_vehicle'
@@ -181,14 +170,14 @@ class VideoCanvas(QWidget):
                                       '#5daaff' if emergency else '#34d399'), 2))
             x1, y1, x2, y2 = det['bbox']
             painter.drawRect(QRectF(x + x1 * scale, y + y1 * scale, (x2-x1)*scale, (y2-y1)*scale))
-            name = ('Possible accident' if accident else 'Possible jaywalking' if violation else
+            name = ('Accident' if accident else 'Possible jaywalking' if violation else
                     'Emergency vehicle' if emergency else det['class_name'])
             label = f'{name} {det.get("confidence", 0):.0%}'
             metrics = painter.fontMetrics()
-            label = metrics.elidedText(label, Qt.TextElideMode.ElideRight, max(1, self.width()-12))
+            label = metrics.elidedText(label, Qt.TextElideMode.ElideRight, max(1, int(bounds.width()-12)))
             label_width = metrics.horizontalAdvance(label)+8
-            label_x = max(2, min(x+x1*scale, self.width()-label_width-2))
-            label_y = max(2, min(y+y1*scale-metrics.height()-6, self.height()-metrics.height()-6))
+            label_x = max(bounds.left()+2, min(x+x1*scale, bounds.right()-label_width-2))
+            label_y = max(bounds.top()+2, min(y+y1*scale-metrics.height()-6, bounds.bottom()-metrics.height()-6))
             painter.fillRect(QRectF(label_x, label_y, label_width, metrics.height()+4), QColor('#070d15'))
             painter.drawText(int(label_x+4), int(label_y+metrics.ascent()+2), label)
 
@@ -308,6 +297,9 @@ class CameraCard(QFrame):
         video_row.addWidget(self.upload_button)
         self.upload_button.hide()
         layout.addLayout(video_row)
+        self.specialist_status = CameraStatusLabel('Accident / emergency: waiting for analysis')
+        self.specialist_status.setObjectName('muted')
+        layout.addWidget(self.specialist_status)
         controls = QHBoxLayout()
         self.density_label = QLabel('Simulated vehicles')
         controls.addWidget(self.density_label)
@@ -450,3 +442,17 @@ class CameraCard(QFrame):
                       f'AI {age:.1f}s ago{rate}' if now-lane.result.completed_at <= 2 else
                       'Waiting for a fresh vehicle detection')
         self.telemetry.setText(f'{lane.status}  •  {self.fps:.0f} display FPS  •  {detail}')
+        specialist = lane.accident_result
+        if lane.source in ('off', 'simulation'):
+            self.specialist_status.setText('Simulation only' if lane.source == 'simulation' else 'Accident / emergency: camera off')
+        elif specialist is None:
+            self.specialist_status.setText('Accident / emergency: waiting for analysis')
+        elif (specialist.generation != lane.generation or now-specialist.completed_at > 2
+              or now-specialist.captured_at > 10):
+            self.specialist_status.setText('Accident / emergency: waiting for fresh analysis')
+        elif any(d.get('class_name') == 'emergency_vehicle' for d in specialist.detections):
+            self.specialist_status.setText('Emergency vehicle detected - lane priority requested')
+        elif any(d.get('class_name') == 'possible_accident' for d in specialist.detections):
+            self.specialist_status.setText('Accident detected - added to Accident Reports')
+        else:
+            self.specialist_status.setText('No accident or emergency detected')

@@ -59,7 +59,7 @@ def inference_process(requests, responses, profile='all'):
             result = detector.detect(frame, annotate=False)
             if detector.device == 'cpu' and torch.get_num_threads() != threads:
                 torch.set_num_threads(threads)
-            # Separate processes/queues keep slow Model.pt inference from
+            # Separate processes/queues keep specialist best.pt inference from
             # delaying pretrained vehicle boxes or overwriting their stream.
             responses.put(('result', lane_id, generation, sequence, captured_at,
                            tuple(result['detections']), time.monotonic()-started,

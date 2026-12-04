@@ -180,7 +180,7 @@ class TrafficLightController:
         return self._phase_for_lane(lane)
 
     def _detected_emergency_lane(self, current_time: Optional[float] = None) -> Optional[int]:
-        """Require distinct fresh emergency observations spanning 1.5 seconds."""
+        """Prioritize a lane from its first fresh emergency detection."""
         if current_time is None:
             current_time = time.time()
 
@@ -189,8 +189,6 @@ class TrafficLightController:
             if (
                 self.lane_available[lane] and self.lane_stats[lane].get("emergency_flag", False)
                 and first_seen is not None
-                and self.lane_stats[lane].get('emergency_observations', 0) >= 2
-                and self.lane_stats[lane].get('emergency_last_seen', first_seen) - first_seen >= EMERGENCY_OBSERVATION_SECONDS
                 and 0 <= current_time-self.lane_stats[lane]['emergency_last_seen'] <= 2.
                 and lane not in self.emergency_exhausted_lanes
             ):

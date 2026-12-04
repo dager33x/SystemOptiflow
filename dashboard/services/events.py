@@ -5,7 +5,7 @@ from dashboard.models.stop_line import CrossingTracker
 from dashboard.models.incident_detection import IncidentDetector
 from dashboard.utils.app_config import SETTINGS
 from dashboard.models.notification import Notification
-from dashboard.models.accident_confirmation import AccidentConfirmation, configured_accident_confirmation
+from dashboard.models.accident_confirmation import AccidentConfirmation
 
 LOGGER = logging.getLogger(__name__)
 LOGGER.setLevel(logging.INFO)
@@ -24,7 +24,6 @@ class EventRecorder:
         self.jaywalkers = [AccidentConfirmation(SETTINGS.get('jaywalking_confidence', .65),
                            max_gap=8., clear_seconds=10.,
                            class_name='possible_jaywalking', source='violation') for _ in range(4)]
-        self.accident_models = [configured_accident_confirmation() for _ in range(4)]
         self.last_incident = [None] * 4
         self.last_diagnostic = [float('-inf')] * 4
         self.violation_count = 0
@@ -82,7 +81,6 @@ class EventRecorder:
         result = lane.accident_result
         if lane.source in ('simulation', 'off'):
             self.accident_tokens[lane_id] = None
-            self.accident_models[lane_id].reset()
             self.jaywalkers[lane_id].reset()
             return
         if result is None or result.generation != lane.generation:
@@ -109,41 +107,32 @@ class EventRecorder:
                          'Repeated model predictions identified a pedestrian region. Review the evidence.')
 
     def _record_incidents(self, lane_id, lane, frame, learned_detections, candidates):
+        if not SETTINGS.get('enable_automatic_incident_logging', False):
+            self.incidents[lane_id].reset()
+            return
         h, w = frame.shape[:2]
         previous = self.last_incident[lane_id]
         recent = (previous is not None and previous[0] == lane.source
                   and 0 <= lane.result.captured_at-previous[1] < 30)
-        gate = self.accident_models[lane_id]
-        previous_observation = gate.timestamp
-        learned = gate.observe(
-            learned_detections,
-            frame.shape, lane.result.captured_at, lane.generation,
-            allow_alert=not recent)
-        if lane.result.captured_at-self.last_diagnostic[lane_id] >= 5 or learned:
-            self.last_diagnostic[lane_id] = lane.result.captured_at
-            model_boxes = [d for d in learned_detections if d.get('class_name') == 'possible_accident'
-                           and d.get('source') == 'accident']
-            seed_boxes = sum(d.get('confidence', 0) >= gate.confidence for d in model_boxes)
-            gap = (0. if previous_observation is None else lane.result.captured_at-previous_observation)
-            LOGGER.info('Accident gate lane=%d sequence=%s model_boxes=%d seed_boxes=%d '
-                        'regions=%d observations=%d new_alerts=%d gap=%.1fs max_gap=%.1fs cooldown=%s',
-                        lane_id, lane.result.sequence, len(model_boxes), seed_boxes, len(gate.regions),
-                        max((r['count'] for r in gate.regions), default=0), len(learned), gap, gate.max_gap, recent)
+        # Only temporally confirmed specialist observations may log.
+        learned = [(d['bbox'], d['confidence']) for d in learned_detections
+                   if not recent and d.get('class_name') == 'possible_accident'
+                   and d.get('source') == 'accident'
+                   and d.get('specialist_confirmed', False)
+                   and d.get('confidence', 0) >= SETTINGS.get('accident_model_confidence', .3)]
         if learned:
             import cv2
             evidence = frame.copy()
             for box, confidence in learned:
                 x1, y1, x2, y2 = map(round, box)
                 cv2.rectangle(evidence, (x1, y1), (x2, y2), (0, 165, 255), 3)
-            cv2.putText(evidence, 'MODEL: POSSIBLE ACCIDENT - REVIEW REQUIRED', (12, 28),
+            cv2.putText(evidence, 'POSSIBLE ACCIDENT - REVIEW REQUIRED', (12, 28),
                         cv2.FONT_HERSHEY_SIMPLEX, .55, (0, 165, 255), 2)
             self.accidents.report_accident(lane_id, 'Moderate',
-                'Possible accident - review required. Trained accident model Model.pt detected an accident region '
-                'with a strong prediction corroborated by repeated localized supporting observations. '
-                f'Latest model confidence: {max(c for _, c in learned):.1%}. '
-                'Crash and severity remain unconfirmed.', evidence)
+                f'Possible accident: repeated detections by {SETTINGS.get("accident_model_file", "mopt-model.pt")}. '
+                f'Model confidence: {max(c for _, c in learned):.1%}.', evidence)
             self._notify('incident', lane_id, 'Possible accident',
-                         'The trained accident model detected a persistent accident region. Review the evidence.')
+                         'Repeated accident detections were added to Accident Reports for review.')
             self.last_incident[lane_id] = (lane.source, lane.result.captured_at)
             recent = True
         for boxes in ([] if recent else candidates):

@@ -3,8 +3,9 @@ from dataclasses import dataclass, replace
 from threading import Lock
 from collections import deque
 from dashboard.models.stop_line import StopLine
-from dashboard.models.detection.vehicle_classes import QUEUE_VEHICLE_CLASSES
 from dashboard.models.emergency_confirmation import EmergencyConfirmation
+from dashboard.models.accident_confirmation import configured_accident_confirmation
+from dashboard.models.detection.vehicle_classes import QUEUE_VEHICLE_CLASSES
 
 
 DIRECTIONS = ('North', 'South', 'East', 'West')
@@ -35,6 +36,8 @@ class DetectionPacket:
     frame: object = None
     signal: str = None
     signal_epoch: int = 0
+    # Raw specialist candidates are display-only; never feed signal control.
+    candidate_detections: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -103,7 +106,7 @@ def active_detections(lane, now, max_frame_age=1.0, max_result_age=2.0, max_capt
         return ()
     if lane.source == 'simulation':
         return frame.simulated_detections
-    # Emergency evidence comes from the independent Model.pt stream. Its
+    # Emergency evidence comes from the independent mopt-model.pt stream. Its
     # capture age never refreshes just because the fast YOLOv8 stream updates.
     specialist = lane.accident_result or lane.result
     urgent = ()
@@ -145,8 +148,9 @@ class DashboardStore:
     def __init__(self):
         self._lock = Lock()
         self._lanes = [LaneState(density=n) for n in (8, 5, 12, 6)]
-        self._emergency_gates = [EmergencyConfirmation() for _ in self._lanes]
         self._notifications = deque(maxlen=200)
+        self._emergency_gates = [EmergencyConfirmation() for _ in range(4)]
+        self._accident_gates = [configured_accident_confirmation() for _ in range(4)]
         self.ai_enabled = True
         self.ai_status = 'Standby — connect to a camera'
         self.accident_status = 'Accident model starting'
@@ -216,7 +220,27 @@ class DashboardStore:
             if (self.ai_enabled and packet.generation == old.generation and
                     (previous is None or packet.sequence > previous.sequence)):
                 if accident:
-                    packet = replace(packet, detections=self._emergency_gates[lane].filter(packet))
+                    gate = self._accident_gates[lane]
+                    detections = self._emergency_gates[lane].filter(packet)
+                    if packet.frame is None:
+                        gate.reset()
+                        detections = ()
+                    else:
+                        gate.observe(detections, packet.frame.shape,
+                                     packet.captured_at, packet.generation)
+                        detections = tuple(
+                            dict(d, specialist_confirmed=True)
+                            for d in detections
+                            if d.get('class_name') != 'possible_accident' or
+                            (d.get('source') == 'accident'
+                             and d.get('confidence', 0) >= gate.continuation_confidence
+                             and any(r['reported'] and r['last'] == packet.captured_at
+                                     and r['count'] >= gate.min_frames
+                                     and packet.captured_at-r['start'] >= gate.hold_seconds
+                                     and any(score >= gate.confidence for _, score in r['evidence'])
+                                     and gate._match_score(d['bbox'], r['box']) > 0
+                                     for r in gate.regions)))
+                    packet = replace(packet, detections=detections, candidate_detections=())
                 self._lanes[lane] = replace(old, **{field: packet})
 
     def publish_live_detection(self, lane, packet):
@@ -231,6 +255,7 @@ class DashboardStore:
             old = self._lanes[lane]
             if generation == old.generation:
                 self._emergency_gates[lane].reset()
+                self._accident_gates[lane].reset()
                 self._lanes[lane] = replace(old, frame=None, result=None, live_result=None, accident_result=None, status=status)
 
     def set_ai(self, enabled):

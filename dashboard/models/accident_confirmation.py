@@ -117,6 +117,9 @@ class AccidentConfirmation:
                 alerts.append((box, confidence))
         for index, region in enumerate(self.regions):
             if index not in matched:
+                region['count'] = 0
+                region['evidence'] = []
+                region['start'] = timestamp
                 if (region.get('clear_since') is None or previous_timestamp is None
                         or timestamp-previous_timestamp > self.max_gap):
                     region['clear_since'] = timestamp
@@ -134,10 +137,10 @@ def configured_accident_confirmation():
     from dashboard.utils.app_config import SETTINGS
     confidence = SETTINGS.get('accident_confirmation_confidence', .8)
     return AccidentConfirmation(
-        confidence=confidence, continuation_confidence=max(.65, round(confidence-.15, 2)),
+        confidence=confidence, continuation_confidence=SETTINGS.get('accident_model_confidence', .6),
         support_before_seed=True, evidence_window=20.,
         hold_seconds=SETTINGS.get('accident_model_hold_seconds', 2.5),
-        min_frames=SETTINGS.get('incident_support_min_frames', 3),
+        min_frames=SETTINGS.get('accident_model_min_frames', 4),
         max_gap=SETTINGS.get('accident_model_max_gap', 10.), clear_seconds=30.,
         stationary_fraction=SETTINGS.get('accident_stationary_fraction', .25),
         immediate_confidence=None)

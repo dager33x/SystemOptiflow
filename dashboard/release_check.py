@@ -27,7 +27,7 @@ def run(output_directory):
         from dashboard.services.workers import inference_process
         from dashboard.utils.paths import get_resource_path, get_data_path
 
-        for name in ('Model.pt', 'yolov8n.pt', 'smart_traffic_dqn.zip',
+        for name in ('mopt-model.pt', 'yolov8n.pt', 'smart_traffic_dqn.zip',
                      'assets/logo.png', 'assets/login_reference.png',
                      'assets/sounds/incident.wav', 'assets/sounds/violation.wav'):
             assert Path(get_resource_path(name)).is_file(), name
@@ -75,7 +75,7 @@ def run(output_directory):
         requests.put(None)
         worker.join(20)
         assert worker.exitcode == 0, worker.exitcode
-        report['checks'].append('frozen multiprocessing, Model.pt load and CPU inference')
+        report['checks'].append('frozen multiprocessing, mopt-model.pt load and CPU inference')
 
         from dashboard.models.detection.traffic_controller import TrafficLightController
         traffic = TrafficLightController(use_pretrained=False, detector=object())

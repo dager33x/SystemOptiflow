@@ -8,15 +8,19 @@ class EmergencyConfirmation:
     # Conservative confirmation policy; model confidence is not a calibrated
     # probability. Never reuse accident evidence or held optical-flow boxes.
     confidence = .70
-    strong_confidence = .93
     min_frames = 2
     hold_seconds = .75
-    continuation_confidence = .85
-    continuation_seconds = 10.
+    continuation_confidence = .50
+    continuation_seconds = 2.5
     max_gap = 10.
     window = 10.
 
     def __init__(self):
+        from dashboard.utils.app_config import SETTINGS
+        self.confidence = SETTINGS.get('emergency_confirmation_confidence', .45)
+        self.min_frames = SETTINGS.get('emergency_confirmation_min_frames', 1)
+        self.hold_seconds = SETTINGS.get('emergency_confirmation_hold_seconds', 0.)
+        self.continuation_confidence = min(self.confidence, SETTINGS.get('yolo_emergency_confidence', .3))
         self.reset()
 
     def reset(self):
@@ -60,7 +64,7 @@ class EmergencyConfirmation:
             if d.get('class_name') != 'emergency_vehicle' or d.get('source') != 'custom':
                 continue
             score, box = d.get('confidence', 0.), d.get('bbox', ())
-            if (not isfinite(score) or not self.confidence <= score <= 1.
+            if (not isfinite(score) or not self.continuation_confidence <= score <= 1.
                     or len(box) != 4 or not all(isfinite(v) for v in box)):
                 continue
             if not (0 <= box[0] < box[2] <= width and 0 <= box[1] < box[3] <= height):
@@ -80,21 +84,31 @@ class EmergencyConfirmation:
             score, index = max(((self.match(box, t['box']), i) for i, t in enumerate(tracks)),
                                default=(0., -1))
             previous = tracks.pop(index) if score else {}
+            # Lower-confidence fresh observations may sustain an established
+            # ambulance briefly; they must never seed or confirm a new one.
+            if d['confidence'] < self.confidence and not previous.get('confirmed', False):
+                continue
             history = previous.get('history', [])
             history = [(ts, conf) for ts, conf in history if at-ts <= self.window]
-            history.append((at, d['confidence']))
-            strong = [(ts, conf) for ts, conf in history if conf >= self.strong_confidence]
-            confirmed = (len(strong) >= self.min_frames
-                         and strong[-1][0]-strong[0][0] >= self.hold_seconds)
+            if d['confidence'] >= self.confidence:
+                history.append((at, d['confidence']))
+            # Every history entry already passed the emergency confidence gate.
+            # Requiring .93 twice silently discarded otherwise consistent .70-.92
+            # ambulance detections, irrespective of their duration.
+            confirmed = (len(history) >= self.min_frames
+                         and history[-1][0]-history[0][0] >= self.hold_seconds
+                         and d['confidence'] >= self.confidence)
             # Once established, tolerate an occluded view only while the same
             # object keeps supplying fresh classifier evidence. Never promote a
             # different vehicle using this track's earlier ambulance evidence.
             supported_at = previous.get('supported_at', at)
-            if d['confidence'] >= self.continuation_confidence:
+            if d['confidence'] >= self.confidence:
                 supported_at = at
             continuing = (previous.get('confirmed', False)
                           and at-supported_at <= self.continuation_seconds)
             confirmed = confirmed or continuing
+            if not confirmed and d['confidence'] < self.confidence:
+                continue
             current.append(dict(box=box, last=at, history=history,
                                 confirmed=confirmed, supported_at=supported_at))
             if confirmed:
