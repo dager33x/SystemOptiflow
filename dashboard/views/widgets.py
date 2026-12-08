@@ -445,6 +445,8 @@ class CameraCard(QFrame):
         specialist = lane.accident_result
         if lane.source in ('off', 'simulation'):
             self.specialist_status.setText('Simulation only' if lane.source == 'simulation' else 'Accident / emergency: camera off')
+        elif lane.last_incident_at is not None and 0 <= now-lane.last_incident_at <= 15.:
+            self.specialist_status.setText(lane.last_incident_title + ' - saved to Accident Reports')
         elif specialist is None:
             self.specialist_status.setText('Accident / emergency: waiting for analysis')
         elif (specialist.generation != lane.generation or now-specialist.completed_at > 2
@@ -455,4 +457,4 @@ class CameraCard(QFrame):
         elif any(d.get('class_name') == 'possible_accident' for d in specialist.detections):
             self.specialist_status.setText('Accident detected - added to Accident Reports')
         else:
-            self.specialist_status.setText('No accident or emergency detected')
+            self.specialist_status.setText('No confirmed accident or emergency candidate in this analysis')

@@ -2,6 +2,7 @@
 from dataclasses import dataclass, replace
 from threading import Lock
 from collections import deque
+import time
 from dashboard.models.stop_line import StopLine
 from dashboard.models.emergency_confirmation import EmergencyConfirmation
 from dashboard.models.accident_confirmation import configured_accident_confirmation
@@ -58,6 +59,8 @@ class LaneState:
     signal_epoch: int = 0
     accident_result: object = None
     live_result: object = None
+    last_incident_at: float = None
+    last_incident_title: str = ''
 
 
 def live_detections(lane, now):
@@ -107,7 +110,7 @@ def active_detections(lane, now, max_frame_age=1.0, max_result_age=2.0, max_capt
     if lane.source == 'simulation':
         return frame.simulated_detections
     # Emergency evidence comes from the independent mopt-model.pt stream. Its
-    # capture age never refreshes just because the fast YOLOv8 stream updates.
+    # capture age never refreshes just because the fast YOLO26 stream updates.
     specialist = lane.accident_result or lane.result
     urgent = ()
     if (specialist is not None and specialist.generation == lane.generation
@@ -164,6 +167,12 @@ class DashboardStore:
     def notify(self, notification):
         with self._lock:
             self._notifications.append(notification)
+            if (notification.kind == 'incident' and not notification.simulated
+                    and 0 <= notification.lane < len(self._lanes)):
+                old = self._lanes[notification.lane]
+                if old.source not in ('off', 'simulation'):
+                    self._lanes[notification.lane] = replace(old,
+                        last_incident_at=time.monotonic(), last_incident_title=notification.title)
 
     def drain_notifications(self):
         with self._lock:
@@ -179,7 +188,9 @@ class DashboardStore:
         with self._lock:
             old = self._lanes[lane]
             self._lanes[lane] = replace(old, source=source, generation=old.generation + 1,
-                                        frame=None, result=None, live_result=None, accident_result=None, vehicles=0, status='Off' if source == 'off' else 'Connecting…')
+                                        frame=None, result=None, live_result=None, accident_result=None, vehicles=0,
+                                        last_incident_at=None, last_incident_title='',
+                                        status='Off' if source == 'off' else 'Connecting…')
 
     def rewind_video(self, lane, generation):
         """Invalidate old tracks and model work at a video cut/loop."""
@@ -189,7 +200,8 @@ class DashboardStore:
                 return None
             generation += 1
             self._lanes[lane] = replace(old, generation=generation, frame=None, result=None,
-                                        live_result=None, accident_result=None, vehicles=0)
+                                        live_result=None, accident_result=None, vehicles=0,
+                                        last_incident_at=None, last_incident_title='')
             return generation
 
     def set_simulation(self, lane, density=None, emergency=None, accident=None, violation=None):
@@ -222,25 +234,29 @@ class DashboardStore:
                 if accident:
                     gate = self._accident_gates[lane]
                     detections = self._emergency_gates[lane].filter(packet)
+                    candidates = tuple(d for d in detections if d.get('class_name') == 'possible_accident'
+                                       and d.get('source') == 'accident')
                     if packet.frame is None:
                         gate.reset()
                         detections = ()
+                        new_alerts = []
                     else:
-                        gate.observe(detections, packet.frame.shape,
-                                     packet.captured_at, packet.generation)
+                        new_alerts = gate.observe(detections, packet.frame.shape,
+                                                 packet.captured_at, packet.generation)
                         detections = tuple(
-                            dict(d, specialist_confirmed=True)
+                            dict(d, specialist_confirmed=True,
+                                 new_accident=any(gate._match_score(d['bbox'], box) > 0
+                                                  for box, _ in new_alerts)
+                                 if d.get('class_name') == 'possible_accident' else False)
                             for d in detections
                             if d.get('class_name') != 'possible_accident' or
                             (d.get('source') == 'accident'
                              and d.get('confidence', 0) >= gate.continuation_confidence
                              and any(r['reported'] and r['last'] == packet.captured_at
-                                     and r['count'] >= gate.min_frames
-                                     and packet.captured_at-r['start'] >= gate.hold_seconds
-                                     and any(score >= gate.confidence for _, score in r['evidence'])
+                                     and r.get('current_confirmed', False)
                                      and gate._match_score(d['bbox'], r['box']) > 0
                                      for r in gate.regions)))
-                    packet = replace(packet, detections=detections, candidate_detections=())
+                    packet = replace(packet, detections=detections, candidate_detections=candidates)
                 self._lanes[lane] = replace(old, **{field: packet})
 
     def publish_live_detection(self, lane, packet):

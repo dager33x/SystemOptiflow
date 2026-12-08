@@ -11,6 +11,7 @@ import numpy as np
 
 from .detection_fusion import fuse_detections
 from .vehicle_classes import VEHICLE_CLASSES
+from .vehicle_context import RecentVehicleContext
 from dashboard.utils.app_config import SETTINGS
 from dashboard.utils.paths import get_resource_path
 
@@ -38,20 +39,21 @@ def has_vehicle_context(accident, vehicles):
 
 
 class YOLODetector:
-    """Use custom local traffic classes alongside pretrained YOLOv8 classes."""
+    """Use custom local traffic classes alongside pretrained YOLO26 classes."""
 
     def __init__(self, model_name: str = None, *, sources=None, image_size=None, include_violations=True):
         self.logger = logging.getLogger(__name__)
         self.pretrained_model = None
         self.custom_model = None
         self.accident_model = None
-        self.pretrained_model_name = 'yolov8n.pt'
+        self.pretrained_model_name = 'yolo26n.pt'
         self.custom_model_name = model_name or SETTINGS.get('emergency_model_file', 'mopt-model.pt')
         self.accident_model_name = SETTINGS.get('accident_model_file', 'mopt-model.pt')
         self.confidence_threshold = SETTINGS.get('vehicle_confidence', 0.18)
         self.sources = sources or ('pretrained', 'custom')
         self.image_size = image_size
         self.include_violations = include_violations
+        self.vehicle_context_memory = RecentVehicleContext()
         self._inference_lock = Lock()
         try:
             import torch
@@ -62,6 +64,7 @@ class YOLODetector:
             'car': (0, 255, 0), 'motorcycle': (0, 255, 255),
             'bus': (255, 255, 0), 'truck': (0, 165, 255),
             'bicycle': (255, 0, 255), 'traffic light': (0, 0, 255),
+            'person': (255, 180, 80),
             'emergency_vehicle': (255, 0, 0), 'jeepney': (128, 0, 128),
             'possible_accident': (0, 165, 255),
         }
@@ -131,7 +134,7 @@ class YOLODetector:
         # training classes overlap COCO; vehicle inference stays independent.
         allowed = ({'emergency_vehicle', 'possible_accident'} if source == 'custom' else
                    {'possible_accident'} if source == 'accident' else
-                   {'car', 'bus', 'truck', 'motorcycle', 'bicycle'})
+                   {'car', 'bus', 'truck', 'motorcycle', 'bicycle', 'person'})
         names = network.names
         for box in results[0].boxes:
             confidence = float(box.conf[0])
@@ -179,7 +182,8 @@ class YOLODetector:
                              SETTINGS.get('accident_model_confidence', .3))
         return detections
 
-    def detect(self, frame: np.ndarray, *, annotate=True, vehicle_context=None) -> Dict:
+    def detect(self, frame: np.ndarray, *, annotate=True, vehicle_context=None,
+               context_key=None, captured_at=None) -> Dict:
         """Run each available model; expose degraded operation to callers."""
         if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
             return {'detections': [], 'annotated_frame': frame, 'success': False,
@@ -205,6 +209,8 @@ class YOLODetector:
                     vehicles = ([d for d in detections if d['class_name'] in VEHICLE_CLASSES]
                                 if vehicle_context is None else
                                 [d for d in vehicle_context if d.get('class_name') in VEHICLE_CLASSES])
+                    vehicles = self.vehicle_context_memory.observe(vehicles, frame.shape,
+                        time.monotonic() if captured_at is None else captured_at, context_key)
                     detections = [d for d in detections if d['class_name'] != 'possible_accident'
                                   or has_vehicle_context(d, vehicles)]
                 return {

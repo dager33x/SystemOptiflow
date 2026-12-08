@@ -14,6 +14,9 @@ from dashboard.models.dashboard import DetectionPacket
 from dashboard.models.detection.detection_fusion import intersection_over_union
 from dashboard.models.detection.vehicle_classes import VEHICLE_CLASSES
 
+# Pedestrians need display tracking but must never contribute to vehicle queues.
+DISPLAY_CLASSES = VEHICLE_CLASSES | {'person'}
+
 
 @dataclass
 class Track:
@@ -78,7 +81,7 @@ class LiveVehicleTracker:
         gray, scale = self.gray(result.frame)
         tracks = []
         for detection in result.detections:
-            if detection.get('class_name') not in VEHICLE_CLASSES:
+            if detection.get('class_name') not in DISPLAY_CLASSES:
                 continue
             box = np.asarray(detection['bbox'], dtype=np.float32)*scale
             if box.shape != (4,) or not np.isfinite(box).all():
@@ -223,7 +226,9 @@ class LiveVehicleTracker:
 
     def identify(self, tracks, previous):
         pairs = sorted(((intersection_over_union(new.box, old.box), i, j)
-                        for i, new in enumerate(tracks) for j, old in enumerate(previous)), reverse=True)
+                        for i, new in enumerate(tracks) for j, old in enumerate(previous)
+                        if (new.detection['class_name'] == 'person') ==
+                           (old.detection['class_name'] == 'person')), reverse=True)
         used_new, used_old = set(), set()
         for overlap, i, j in pairs:
             if overlap >= .2 and i not in used_new and j not in used_old:

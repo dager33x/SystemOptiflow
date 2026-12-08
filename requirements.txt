@@ -1,5 +1,6 @@
-# Complete desktop runtime; local best.pt, yolov8n.pt and bestw.pt are required.
+# Complete desktop runtime; local mopt-model.pt and yolo26n.pt are required.
 PySide6==6.10.2
+Pillow>=10,<13
 ultralytics==8.4.19
 numpy>=1.26,<3
 opencv-python>=4.8,<5

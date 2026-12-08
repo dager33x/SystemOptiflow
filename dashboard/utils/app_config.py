@@ -16,7 +16,7 @@ SETTINGS = {
     "traffic_image_size": 416,    # Fast vehicle + emergency models on each fresh frame
     "specialist_image_size": 512, # mopt-model.pt ambulance and accident inference
     "accident_image_size": 416,   # Lower-cadence specialist results, separate from vehicle boxes
-    "specialist_interval_seconds": 0.75, # Leave CPU time for vehicle detection and display
+    "specialist_interval_seconds": 0.35, # Retain repeated evidence during brief impact/rollover scenes
     "video_decode_threads": 1,    # Bound FFmpeg's per-video CPU use with four feeds
     "yolo_fusion_iou": 0.55,       # Overlap needed to merge dual-model boxes
     "yolo_emergency_confidence": 0.45,
@@ -26,18 +26,19 @@ SETTINGS = {
     "enable_automatic_incident_logging": True, # Log each detected accident with duplicate suppression
     "emergency_model_file": "mopt-model.pt", # Ambulance labels only; never normal vehicle boxes
     "enable_motion_incident_alerts": False, # Legacy motion heuristic; use trained model for alerts
+    "enable_collision_motion_detection": True, # Approach/contact/deceleration checks from fresh YOLO26 frames
     "incident_min_confidence": 0.65, # Higher threshold for incident tracks than traffic counting
     "incident_stop_seconds": 2.0,   # Sustained stop AFTER an observed approach/contact
     "accident_model_file": "mopt-model.pt", # Accident-only callers use the same specialist checkpoint
-    "accident_model_confidence": 0.20, # Retain weaker follow-up observations
-    "accident_preview_confidence": 0.20,
-    "accident_confirmation_confidence": 0.30,
-    "accident_model_hold_seconds": 0.0, # Respond on the first qualifying observation
-    "accident_model_min_frames": 1,
+    "accident_model_confidence": 0.60, # Allow slightly weaker supporting observations
+    "accident_preview_confidence": 0.75,
+    "accident_confirmation_confidence": 0.75,
+    "accident_model_hold_seconds": 2.0, # Require sustained evidence, never a single prediction
+    "accident_model_min_frames": 4,
     "accident_model_max_gap": 10.0, # Four CPU cameras can take 7-8 seconds per round
     "accident_model_immediate_confidence": None,
-    "accident_stationary_fraction": None, # Impact regions may move; spatial matching still applies
-    "accident_require_vehicle_context": False, # Crashed/occluded vehicles may lose their vehicle label
+    "accident_stationary_fraction": 0.05, # Reject drifting normal vehicles; moving impacts use temporal evidence
+    "accident_require_vehicle_context": True, # Check against YOLO26 vehicles on the same frame
     
     # Camera / Display Settings
     "show_simulation_text": True,  # Show "SIMULATION" text overlay?

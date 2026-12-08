@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS public.reports (
     report_id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
     title TEXT NOT NULL,
     description TEXT,
+    images JSONB NOT NULL DEFAULT '[]'::jsonb,
     priority TEXT CHECK (priority IN ('Low', 'Medium', 'High')) DEFAULT 'Medium',
     status TEXT CHECK (status IN ('Open', 'In Progress', 'Resolved', 'Closed')) DEFAULT 'Open',
     author_id UUID REFERENCES public.users(user_id) ON DELETE SET NULL,

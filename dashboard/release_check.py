@@ -27,7 +27,7 @@ def run(output_directory):
         from dashboard.services.workers import inference_process
         from dashboard.utils.paths import get_resource_path, get_data_path
 
-        for name in ('mopt-model.pt', 'yolov8n.pt', 'smart_traffic_dqn.zip',
+        for name in ('mopt-model.pt', 'yolo26n.pt', 'smart_traffic_dqn.zip',
                      'assets/logo.png', 'assets/login_reference.png',
                      'assets/sounds/incident.wav', 'assets/sounds/violation.wav'):
             assert Path(get_resource_path(name)).is_file(), name

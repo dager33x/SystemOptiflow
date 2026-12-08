@@ -1,5 +1,6 @@
 # models/database.py
 import os
+import json
 
 from datetime import datetime
 from dotenv import load_dotenv
@@ -262,9 +263,33 @@ class TrafficDB:
             return None
     
     # Issue Reporting
+    _REPORT_IMAGES_MARKER = '\n\n[Optiflow report images v1]\n'
+
+    @classmethod
+    def _decode_report_images(cls, row):
+        """Read attachments saved on databases predating the images column."""
+        row = dict(row)
+        description = row.get('description') or ''
+        text, marker, encoded = description.rpartition(cls._REPORT_IMAGES_MARKER)
+        if marker:
+            try:
+                images = json.loads(encoded)
+                if isinstance(images, list) and all(
+                        isinstance(item, dict) and isinstance(item.get('name'), str)
+                        and isinstance(item.get('data'), str)
+                        and item['data'].startswith('data:image/jpeg;base64,') for item in images):
+                    row['description'] = text
+                    if not row.get('images'):
+                        row['images'] = images
+            except (ValueError, TypeError):
+                pass
+        return row
+
     def create_report(self, title: str, description: str, priority: str, 
-                     author_id: str = None, author_name: str = "Anonymous") -> bool:
+                     author_id: str = None, author_name: str = "Anonymous",
+                     images: Optional[List[Dict]] = None) -> bool:
         """Create a new issue report"""
+        self.last_report_error = ''
         try:
             data = {
                 "title": title,
@@ -275,11 +300,26 @@ class TrafficDB:
                 "author_name": author_name,
                 "created_at": datetime.utcnow().isoformat()
             }
-            # Attempt to insert, might fail if table doesn't exist yet
-            self.supabase.table("reports").insert(data).execute()
+            if images:
+                data['images'] = images
+            try:
+                self.supabase.table("reports").insert(data).execute()
+            except Exception as error:
+                # Only retry an explicit missing-column response: never discard
+                # attachments or retry ambiguous network/permission failures.
+                message = str(error).lower()
+                if not images or 'images' not in message or not (
+                        'PGRST204' == getattr(error, 'code', None) or
+                        'could not find' in message and 'column' in message or
+                        'column' in message and 'does not exist' in message):
+                    raise
+                data.pop('images')
+                data['description'] = description + self._REPORT_IMAGES_MARKER + json.dumps(images)
+                self.supabase.table("reports").insert(data).execute()
             self.save_system_log("REPORT_CREATED", f"New report: {title}")
             return True
         except Exception as e:
+            self.last_report_error = str(e)
             self.logger.error(f"Error creating report: {e}")
             return False
 
@@ -290,7 +330,7 @@ class TrafficDB:
                 .select("*")\
                 .order("created_at", desc=True)\
                 .execute()
-            return response.data
+            return [self._decode_report_images(row) for row in (response.data or [])]
         except Exception as e:
             self.logger.error(f"Error fetching reports: {e}")
             return []
@@ -302,7 +342,7 @@ class TrafficDB:
                 .select("*")\
                 .eq("report_id", report_id)\
                 .execute()
-            return response.data[0] if response.data else None
+            return self._decode_report_images(response.data[0]) if response.data else None
         except Exception as e:
             self.logger.error(f"Error fetching report: {e}")
             return None

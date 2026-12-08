@@ -1,14 +1,17 @@
 """Qt report, incident, settings and administration pages."""
 import csv
 import html
+import base64
+from io import BytesIO
+from PIL import Image, ImageOps
 from pathlib import Path
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QPixmap, QPainter, QColor, QTextDocument
+from PySide6.QtCore import Qt, QUrl, QRectF, QSize
+from PySide6.QtGui import QPixmap, QPainter, QColor, QTextDocument, QTextCursor
 from PySide6.QtPrintSupport import QPrinter
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QLineEdit,
     QTextEdit, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
-    QMessageBox, QFileDialog, QAbstractItemView)
+    QMessageBox, QFileDialog, QAbstractItemView, QListWidget, QListWidgetItem, QSplitter)
 from dashboard.views.widgets import LANE_NAMES
 from dashboard.models.user import User
 
@@ -20,7 +23,130 @@ def button(text, callback, layout):
     return widget
 
 
-def form(parent, title, fields):
+class EvidenceImage(QWidget):
+    """Fit the original evidence image to the resizable review area."""
+    def __init__(self, pixmap):
+        super().__init__()
+        self.original = pixmap
+        self.setMinimumSize(160, 140)
+
+    def sizeHint(self):
+        return QSize(680, 400)
+
+    def image_rect(self):
+        size = self.original.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+        return QRectF((self.width()-size.width())/2, (self.height()-size.height())/2,
+                      size.width(), size.height())
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), self.palette().window())
+        if not self.original.isNull():
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawPixmap(self.image_rect(), self.original, QRectF(self.original.rect()))
+
+
+class ReportDetailsText(QTextEdit):
+    """Scale embedded report photos to the available window width."""
+    def __init__(self):
+        super().__init__()
+        self.setReadOnly(True)
+
+    def setHtml(self, content):
+        super().setHtml(content)
+        self._resize_images()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._resize_images()
+
+    def _resize_images(self):
+        document = self.document()
+        width = max(1, self.viewport().width() - 2 * document.documentMargin() - 4)
+        block = document.begin()
+        while block.isValid():
+            fragment_iterator = block.begin()
+            while not fragment_iterator.atEnd():
+                fragment = fragment_iterator.fragment()
+                if fragment.isValid() and fragment.charFormat().isImageFormat():
+                    image_format = fragment.charFormat().toImageFormat()
+                    image = document.resource(QTextDocument.ResourceType.ImageResource,
+                                              QUrl(image_format.name()))
+                    if image is not None and not image.isNull() and image.width() > 0:
+                        image_format.setWidth(width)
+                        image_format.setHeight(width * image.height() / image.width())
+                        cursor = QTextCursor(document)
+                        cursor.setPosition(fragment.position())
+                        cursor.setPosition(fragment.position() + fragment.length(),
+                                           QTextCursor.MoveMode.KeepAnchor)
+                        cursor.setCharFormat(image_format)
+                fragment_iterator += 1
+            block = block.next()
+
+
+class ReportImages(QWidget):
+    """Optional report attachments, stored with the report for other computers."""
+    def __init__(self):
+        super().__init__()
+        self.images = []
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(QLabel('Optional: up to 5 images, 5 MB each (PNG, JPG, JPEG, WebP).'))
+        self.list = QListWidget()
+        self.list.setMaximumHeight(170)
+        layout.addWidget(self.list)
+        actions = QHBoxLayout()
+        button('Upload images…', self.choose, actions)
+        button('Remove selected', self.remove, actions)
+        layout.addLayout(actions)
+
+    def choose(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, 'Upload report images', '',
+                                               'Images (*.png *.PNG *.jpg *.JPG *.jpeg *.JPEG *.jfif *.JFIF *.webp *.WEBP);;All files (*)')
+        for filename in paths:
+            if len(self.images) >= 5:
+                QMessageBox.warning(self, 'Image limit', 'You can attach up to 5 images.')
+                break
+            try:
+                path = Path(filename)
+                if path.stat().st_size > 5 * 1024 * 1024:
+                    raise ValueError('Each image must be 5 MB or smaller.')
+                raw = path.read_bytes()
+                if len(raw) > 5 * 1024 * 1024:
+                    raise ValueError('Each image must be 5 MB or smaller.')
+                # Decode JPEGs independently of Qt image plugins, including
+                # CMYK camera exports, and honor phone-photo orientation.
+                with Image.open(BytesIO(raw)) as image:
+                    if image.width * image.height > 40000000:
+                        raise ValueError('Choose an image with at most 40 megapixels.')
+                    image = ImageOps.exif_transpose(image)
+                    image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+                    normalized = BytesIO()
+                    image.convert('RGB').save(normalized, format='JPEG', quality=85)
+                jpeg = normalized.getvalue()
+                pixmap = QPixmap()
+                # PNG preview also works in environments without Qt's JPEG plugin.
+                preview = BytesIO()
+                image.convert('RGB').save(preview, format='PNG')
+                if not pixmap.loadFromData(preview.getvalue(), 'PNG'):
+                    raise ValueError('This image could not be previewed.')
+                source = 'data:image/jpeg;base64,' + base64.b64encode(jpeg).decode('ascii')
+                self.images.append({'name': path.name, 'data': source})
+                item = QListWidgetItem(path.name)
+                from PySide6.QtGui import QIcon
+                item.setIcon(QIcon(pixmap))
+                self.list.addItem(item)
+            except (OSError, ValueError, Image.DecompressionBombError) as error:
+                QMessageBox.warning(self, 'Cannot attach image', str(error))
+
+    def remove(self):
+        index = self.list.currentRow()
+        if index >= 0:
+            self.list.takeItem(index)
+            self.images.pop(index)
+
+
+def form(parent, title, fields, allow_images=False):
     dialog = QDialog(parent)
     dialog.setWindowTitle(title)
     dialog.setMinimumWidth(460)
@@ -38,15 +164,21 @@ def form(parent, title, fields):
                 control.setEchoMode(QLineEdit.EchoMode.Password)
         inputs[key] = control
         layout.addRow(label, control)
+    attachments = ReportImages() if allow_images else None
+    if attachments is not None:
+        layout.addRow('Images', attachments)
     actions = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
     actions.accepted.connect(dialog.accept)
     actions.rejected.connect(dialog.reject)
     layout.addRow(actions)
     if dialog.exec() != QDialog.DialogCode.Accepted:
         return None
-    return {key: value.currentText() if isinstance(value, QComboBox) else
+    result = {key: value.currentText() if isinstance(value, QComboBox) else
             value.toPlainText().strip() if isinstance(value, QTextEdit) else
             value.text() if 'password' in key else value.text().strip() for key, value in inputs.items()}
+    if attachments is not None:
+        result['images'] = attachments.images
+    return result
 
 
 class TablePage(QWidget):
@@ -188,7 +320,7 @@ class RecordsPage(TablePage):
 
     def create_report(self):
         data = form(self, 'Create issue report', [('title', 'Title', ''), ('description', 'Description', ''),
-                    ('priority', 'Priority', ['Low', 'Medium', 'High', 'Critical'])])
+                    ('priority', 'Priority', ['Low', 'Medium', 'High', 'Critical'])], allow_images=True)
         if data is None:
             return
         if not data['title'] or not data['description']:
@@ -201,7 +333,8 @@ class RecordsPage(TablePage):
         if success:
             self.reload()
         else:
-            self.status.setText('Save failed. Check the database connection and permissions.')
+            error = getattr(self.db, 'last_report_error', '') if self.kind == 'issues' else ''
+            self.status.setText('Save failed. ' + (error or 'Check the database connection and permissions.'))
 
     def clear_records(self):
         if self.user.get('role') != 'admin':
@@ -217,11 +350,11 @@ class RecordsPage(TablePage):
             return
         dialog = QDialog(self)
         dialog.setWindowTitle('Record details')
+        dialog.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
         dialog.resize(760, 650)
         layout = QVBoxLayout(dialog)
         document = self.record_document(row)
-        text = QTextEdit()
-        text.setReadOnly(True)
+        text = ReportDetailsText()
         text.setHtml(document)
         layout.addWidget(text, 1)
         source = row.get('image_url')
@@ -230,10 +363,17 @@ class RecordsPage(TablePage):
             if not path.is_file():
                 path = Path(__file__).resolve().parents[2] / source
             if path.is_file():
-                preview = QLabel()
-                preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                preview.setPixmap(QPixmap(str(path)).scaled(680, 300, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-                layout.addWidget(preview)
+                path = path.resolve()
+                preview = EvidenceImage(QPixmap(str(path)))
+                splitter = QSplitter(Qt.Orientation.Vertical)
+                splitter.setChildrenCollapsible(False)
+                layout.removeWidget(text)
+                splitter.addWidget(text)
+                splitter.addWidget(preview)
+                splitter.setStretchFactor(0, 1)
+                splitter.setStretchFactor(1, 3)
+                splitter.setSizes([170, 430])
+                layout.addWidget(splitter, 1)
                 document += f'<img src="{html.escape(path.as_uri())}" width="580">'
             else:
                 layout.addWidget(QLabel('Screenshot is not available on this computer.'))
@@ -255,7 +395,11 @@ class RecordsPage(TablePage):
     def record_document(self, row):
         return '<h1>Optiflow — Record details</h1>' + ''.join(
             f'<p><b>{html.escape(str(key).replace("_", " ").title())}:</b> {html.escape(str(value))}</p>'
-            for key, value in row.items() if key != 'image_url')
+            for key, value in row.items() if key not in ('image_url', 'images')) + ''.join(
+                f'<p>{html.escape(str(image.get("name", "Image")))}</p>'
+                f'<img src="{html.escape(image["data"], quote=True)}" width="580">'
+                for image in (row.get('images') or [])
+                if isinstance(image, dict) and str(image.get('data', '')).startswith('data:image/jpeg;base64,'))
 
 
 class TrafficChart(QWidget):

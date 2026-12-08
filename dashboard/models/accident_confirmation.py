@@ -7,7 +7,8 @@ class AccidentConfirmation:
     def __init__(self, confidence=.6, hold_seconds=1., max_gap=4., clear_seconds=5.,
                  class_name='possible_accident', source='accident', min_frames=3, immediate_confidence=None,
                  stationary_fraction=None, continuation_confidence=None,
-                 support_before_seed=False, evidence_window=None):
+                 support_before_seed=False, evidence_window=None,
+                 strong_confidence=None, strong_min_frames=3, strong_hold_seconds=1.):
         self.confidence, self.hold_seconds = confidence, hold_seconds
         self.max_gap, self.clear_seconds = max_gap, clear_seconds
         self.class_name, self.source = class_name, source
@@ -15,6 +16,8 @@ class AccidentConfirmation:
         self.stationary_fraction = stationary_fraction
         self.support_before_seed = support_before_seed
         self.evidence_window = evidence_window
+        self.strong_confidence = strong_confidence
+        self.strong_min_frames, self.strong_hold_seconds = strong_min_frames, strong_hold_seconds
         # Supporting observations may build a candidate region, but confirmation
         # still requires a strong observation within the evidence window.
         self.continuation_confidence = (confidence if continuation_confidence is None
@@ -85,6 +88,10 @@ class AccidentConfirmation:
                 index = len(self.regions)
                 self.regions.append({'box': box, 'last': timestamp, 'start': timestamp, 'count': 0, 'reported': False, 'origin': box, 'evidence': []})
             region = self.regions[index]
+            if region['count'] == 0:
+                # A broken run starts a new spatial stability check. An old
+                # anchor must not make a moving vehicle appear stationary.
+                region['origin'] = box
             if timestamp-region['last'] > self.max_gap:
                 region['count'], region['start'] = 0, timestamp
                 region['evidence'] = []
@@ -112,11 +119,18 @@ class AccidentConfirmation:
                       any(score >= self.confidence for _, score in region['evidence']))
             confirmed = (strong and region['count'] >= self.min_frames
                          and timestamp-region['start'] >= self.hold_seconds)
+            if self.strong_confidence is not None:
+                high = [(at, score) for at, score in region['evidence']
+                        if score >= self.strong_confidence and timestamp-at <= 2.5]
+                confirmed = confirmed or (len(high) >= self.strong_min_frames
+                    and high[-1][0]-high[0][0] >= self.strong_hold_seconds)
+            region['current_confirmed'] = immediate or confirmed
             if allow_alert and not region['reported'] and (immediate or confirmed):
                 region['reported'] = True
                 alerts.append((box, confidence))
         for index, region in enumerate(self.regions):
             if index not in matched:
+                region['current_confirmed'] = False
                 region['count'] = 0
                 region['evidence'] = []
                 region['start'] = timestamp
@@ -138,9 +152,12 @@ def configured_accident_confirmation():
     confidence = SETTINGS.get('accident_confirmation_confidence', .8)
     return AccidentConfirmation(
         confidence=confidence, continuation_confidence=SETTINGS.get('accident_model_confidence', .6),
-        support_before_seed=True, evidence_window=20.,
+        support_before_seed=True, evidence_window=max(20.,
+            SETTINGS.get('accident_model_min_frames', 4) * SETTINGS.get('accident_model_max_gap', 10.)),
         hold_seconds=SETTINGS.get('accident_model_hold_seconds', 2.5),
         min_frames=SETTINGS.get('accident_model_min_frames', 4),
         max_gap=SETTINGS.get('accident_model_max_gap', 10.), clear_seconds=30.,
         stationary_fraction=SETTINGS.get('accident_stationary_fraction', .25),
+        strong_confidence=SETTINGS.get('accident_strong_confidence', .85),
+        strong_min_frames=3, strong_hold_seconds=.5,
         immediate_confidence=None)
