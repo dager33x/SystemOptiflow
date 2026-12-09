@@ -146,7 +146,7 @@ class AuthController:
             status = User.get_approval_status(user)
             if status == 'pending':
                 self.messages.showinfo('Pending approval',
-                    'Your email is verified, but your account is still awaiting administrator approval.')
+                    'Your email is verified. Your account is waiting for admin approval.')
                 return False
             if status == 'rejected':
                 reason = user.get('rejection_reason') or 'Contact your administrator for details.'

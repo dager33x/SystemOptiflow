@@ -223,10 +223,10 @@ class EventRecorder:
             cv2.putText(evidence, 'POSSIBLE ACCIDENT - REVIEW REQUIRED', (12, 28),
                         cv2.FONT_HERSHEY_SIMPLEX, .55, (0, 165, 255), 2)
             self.accidents.report_accident(lane_id, 'Moderate',
-                f'Possible accident: repeated detections by {SETTINGS.get("accident_model_file", "mopt-model.pt")}. '
+                f'Possible accident: model detection by {SETTINGS.get("accident_model_file", "opti-model.pt")}. '
                 f'Model confidence: {max(c for _, c in learned):.1%}.', evidence)
             self._notify('incident', lane_id, 'Possible accident',
-                         'Repeated accident detections were added to Accident Reports for review.')
+                         'Model accident detections were added to Accident Reports for review.')
             self.last_incident[lane_id] = (lane.source, lane.result.captured_at)
             self.incident_regions[lane_id].extend((at, normalized(box)) for box, _ in learned)
         for boxes in candidates:

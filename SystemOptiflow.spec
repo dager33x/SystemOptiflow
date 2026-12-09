@@ -13,7 +13,7 @@ for pattern in ('*.pyd', '*.dll'):
     binaries += [(str(path), 'torchvision') for path in vision_root.glob(pattern)]
 
 # Distribute resources only, never .env, logs, or incident evidence.
-for name in ('mopt-model.pt', 'yolo26n.pt', 'Optiflow_Dqn.pth', 'smart_traffic_dqn.zip',
+for name in ('opti-model.pt', 'yolo26n.pt', 'Optiflow_Dqn.pth', 'smart_traffic_dqn.zip',
              'assets/logo.png', 'assets/login_reference.png',
              'assets/sounds/incident.wav', 'assets/sounds/violation.wav'):
     source = root / name

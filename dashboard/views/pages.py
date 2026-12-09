@@ -91,14 +91,30 @@ class ReportImages(QWidget):
         self.images = []
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(QLabel('Optional: up to 5 images, 5 MB each (PNG, JPG, JPEG, WebP).'))
+        layout.setSpacing(10)
+        self.summary = QLabel('No images attached · Up to 5 images, 5 MB each')
+        self.summary.setObjectName('hint')
+        layout.addWidget(self.summary)
         self.list = QListWidget()
-        self.list.setMaximumHeight(170)
+        self.list.setIconSize(QSize(56, 42))
+        self.list.setFixedHeight(100)
+        self.list.hide()
         layout.addWidget(self.list)
         actions = QHBoxLayout()
-        button('Upload images…', self.choose, actions)
-        button('Remove selected', self.remove, actions)
+        self.upload = button('Add images…', self.choose, actions)
+        self.remove_button = button('Remove selected', self.remove, actions)
+        self.remove_button.setEnabled(False)
+        self.list.currentRowChanged.connect(lambda row: self.remove_button.setEnabled(row >= 0))
+        actions.addStretch()
         layout.addLayout(actions)
+
+    def refresh(self):
+        count = len(self.images)
+        self.summary.setText(f'{count} of 5 images attached · PNG, JPG or WebP · 5 MB each'
+                             if count else 'No images attached · PNG, JPG or WebP · 5 MB each')
+        self.list.setVisible(count > 0)
+        self.upload.setEnabled(count < 5)
+        self.remove_button.setEnabled(self.list.currentRow() >= 0)
 
     def choose(self):
         paths, _ = QFileDialog.getOpenFileNames(self, 'Upload report images', '',
@@ -138,12 +154,121 @@ class ReportImages(QWidget):
                 self.list.addItem(item)
             except (OSError, ValueError, Image.DecompressionBombError) as error:
                 QMessageBox.warning(self, 'Cannot attach image', str(error))
+        self.refresh()
 
     def remove(self):
         index = self.list.currentRow()
         if index >= 0:
             self.list.takeItem(index)
             self.images.pop(index)
+        self.refresh()
+
+
+class NewIssueDialog(QDialog):
+    """Focused report composer with inline validation and optional evidence."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('New issue report')
+        self.setObjectName('issueComposer')
+        self.setMinimumWidth(560)
+        self.resize(620, 680)
+        self.setStyleSheet('''
+            QDialog#issueComposer { background: #101925; color: #e6edf5; }
+            QDialog#issueComposer QLabel { background: transparent; color: #e6edf5; font-size: 12px; }
+            QDialog#issueComposer QLabel#heading { font-size: 24px; font-weight: 700; }
+            QDialog#issueComposer QLabel#hint { color: #98aabd; font-size: 12px; }
+            QDialog#issueComposer QLabel#fieldLabel { font-weight: 600; }
+            QDialog#issueComposer QLabel#error { color: #ff9a9a; }
+            QDialog#issueComposer QLineEdit, QDialog#issueComposer QTextEdit,
+            QDialog#issueComposer QComboBox, QDialog#issueComposer QListWidget {
+                background: #172435; color: #eef4fc; border: 1px solid #34485e;
+                border-radius: 7px; padding: 10px; font-size: 13px;
+                selection-background-color: #275c85;
+            }
+            QDialog#issueComposer QLineEdit:focus, QDialog#issueComposer QTextEdit:focus,
+            QDialog#issueComposer QComboBox:focus { border: 1px solid #65b8ff; }
+            QDialog#issueComposer QPushButton { background: #203247; color: #e6edf5;
+                border: 1px solid #3b526b; border-radius: 7px; padding: 10px 16px; }
+            QDialog#issueComposer QPushButton:hover { background: #2b435d; }
+            QDialog#issueComposer QPushButton:disabled { color: #6e8197; border-color: #293a4c; }
+            QDialog#issueComposer QPushButton#submit { background: #287cbb;
+                border-color: #4698d3; color: white; font-weight: 600; }
+            QDialog#issueComposer QPushButton#submit:hover { background: #3292d5; }
+        ''')
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 24, 28, 24)
+        layout.setSpacing(10)
+        heading = QLabel('Report an issue')
+        heading.setObjectName('heading')
+        layout.addWidget(heading)
+        subtitle = QLabel('Describe the problem so your team can review and resolve it.')
+        subtitle.setObjectName('hint')
+        subtitle.setWordWrap(True)
+        layout.addWidget(subtitle)
+        layout.addSpacing(12)
+
+        def label(text):
+            widget = QLabel(text)
+            widget.setObjectName('fieldLabel')
+            layout.addWidget(widget)
+            return widget
+
+        title_label = label('Issue title')
+        self.title_input = QLineEdit()
+        title_label.setBuddy(self.title_input)
+        layout.addWidget(self.title_input)
+        description_label = label('Description')
+        self.description = QTextEdit()
+        self.description.setAcceptRichText(False)
+        self.description.setMinimumHeight(140)
+        description_label.setBuddy(self.description)
+        layout.addWidget(self.description, 1)
+        priority_label = label('Priority')
+        self.priority = QComboBox()
+        self.priority.addItems(['Low', 'Medium', 'High', 'Critical'])
+        priority_label.setBuddy(self.priority)
+        layout.addWidget(self.priority)
+        self.priority_hint = QLabel()
+        self.priority_hint.setObjectName('hint')
+        self.priority_hint.setWordWrap(True)
+        layout.addWidget(self.priority_hint)
+        hints = ['Minor issue with little impact on daily operations.',
+                 'Affects normal work, but a workaround is available.',
+                 'Significant disruption that needs prompt attention.',
+                 'Operations are blocked and immediate attention is needed.']
+        self.priority.currentIndexChanged.connect(lambda index: self.priority_hint.setText(hints[index]))
+        self.priority_hint.setText(hints[0])
+        layout.addSpacing(6)
+        label('Supporting images · Optional')
+        self.attachments = ReportImages()
+        layout.addWidget(self.attachments)
+        self.error = QLabel('')
+        self.error.setObjectName('error')
+        self.error.setWordWrap(True)
+        layout.addWidget(self.error)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        button('Cancel', self.reject, actions)
+        submit = button('Create report', self.submit, actions)
+        submit.setObjectName('submit')
+        submit.setDefault(True)
+        layout.addLayout(actions)
+        self.title_input.setFocus()
+
+    def submit(self):
+        if not self.title_input.text().strip():
+            self.error.setText('Enter an issue title before creating the report.')
+            self.title_input.setFocus()
+        elif not self.description.toPlainText().strip():
+            self.error.setText('Add a description so your team can investigate the issue.')
+            self.description.setFocus()
+        else:
+            self.accept()
+
+    def report_data(self):
+        return dict(title=self.title_input.text().strip(),
+                    description=self.description.toPlainText().strip(),
+                    priority=self.priority.currentText(), images=list(self.attachments.images))
 
 
 def form(parent, title, fields, allow_images=False):
@@ -319,13 +444,10 @@ class RecordsPage(TablePage):
         self.run(loader, loaded)
 
     def create_report(self):
-        data = form(self, 'Create issue report', [('title', 'Title', ''), ('description', 'Description', ''),
-                    ('priority', 'Priority', ['Low', 'Medium', 'High', 'Critical'])], allow_images=True)
-        if data is None:
+        dialog = NewIssueDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        if not data['title'] or not data['description']:
-            QMessageBox.warning(self, 'Required fields', 'Enter a title and description.')
-            return
+        data = dialog.report_data()
         self.run(lambda: self.db.create_report(**data, author_id=self.user.get('user_id'),
                  author_name=self.user.get('username', 'User')), self._saved)
 

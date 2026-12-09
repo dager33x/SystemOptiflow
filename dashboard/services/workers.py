@@ -41,7 +41,7 @@ def inference_process(requests, responses, profile='all'):
         from dashboard.models.detection.yolo_detector import YOLODetector
         from dashboard.utils.app_config import SETTINGS
         detector = YOLODetector(
-            sources=('pretrained', 'custom') if profile == 'accident' else
+            sources=('custom',) if profile == 'accident' else
                     ('pretrained',) if profile == 'traffic' else ('pretrained', 'custom'),
             image_size=SETTINGS.get('specialist_image_size' if profile == 'accident' else 'traffic_image_size', 640),
             include_violations=True)
@@ -59,8 +59,8 @@ def inference_process(requests, responses, profile='all'):
             result = detector.detect(frame, annotate=False, context_key=(lane_id, generation),
                                      captured_at=captured_at)
             if profile == 'accident':
-                # YOLO26 supplies same-frame vehicle context inside detect();
-                # only specialist output belongs in the accident stream.
+                # The independent specialist supplies accident/emergency labels;
+                # regular vehicle inference runs in the traffic process.
                 result['detections'] = [d for d in result['detections'] if d.get('source') != 'pretrained']
             if detector.device == 'cpu' and torch.get_num_threads() != threads:
                 torch.set_num_threads(threads)

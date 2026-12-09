@@ -109,7 +109,7 @@ def active_detections(lane, now, max_frame_age=1.0, max_result_age=2.0, max_capt
         return ()
     if lane.source == 'simulation':
         return frame.simulated_detections
-    # Emergency evidence comes from the independent mopt-model.pt stream. Its
+    # Emergency evidence comes from the independent opti-model.pt stream. Its
     # capture age never refreshes just because the fast YOLO26 stream updates.
     specialist = lane.accident_result or lane.result
     urgent = ()

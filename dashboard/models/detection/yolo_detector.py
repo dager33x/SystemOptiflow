@@ -47,8 +47,8 @@ class YOLODetector:
         self.custom_model = None
         self.accident_model = None
         self.pretrained_model_name = 'yolo26n.pt'
-        self.custom_model_name = model_name or SETTINGS.get('emergency_model_file', 'mopt-model.pt')
-        self.accident_model_name = SETTINGS.get('accident_model_file', 'mopt-model.pt')
+        self.custom_model_name = model_name or SETTINGS.get('emergency_model_file', 'opti-model.pt')
+        self.accident_model_name = SETTINGS.get('accident_model_file', 'opti-model.pt')
         self.confidence_threshold = SETTINGS.get('vehicle_confidence', 0.18)
         self.sources = sources or ('pretrained', 'custom')
         self.image_size = image_size
@@ -116,6 +116,7 @@ class YOLODetector:
         specialist_options = {}
         if source in ('custom', 'accident'):
             target_labels = {'accident', 'emergency_vehicle'} if source == 'custom' else {'accident'}
+            target_labels.add('non_accident')
             names = network.names.items() if isinstance(network.names, dict) else enumerate(network.names)
             # Filter before YOLO's max_det limit, so ordinary traffic boxes
             # cannot use up the specialist's detection budget in crowded scenes.
@@ -132,8 +133,8 @@ class YOLODetector:
         height, width = frame.shape[:2]
         # Specialist checkpoints must never label ordinary vehicles. Their
         # training classes overlap COCO; vehicle inference stays independent.
-        allowed = ({'emergency_vehicle', 'possible_accident'} if source == 'custom' else
-                   {'possible_accident'} if source == 'accident' else
+        allowed = ({'emergency_vehicle', 'possible_accident', 'non_accident'} if source == 'custom' else
+                   {'possible_accident', 'non_accident'} if source == 'accident' else
                    {'car', 'bus', 'truck', 'motorcycle', 'bicycle', 'person'})
         names = network.names
         for box in results[0].boxes:
@@ -141,7 +142,7 @@ class YOLODetector:
             class_id = int(box.cls[0])
             class_name = names.get(class_id) if isinstance(names, dict) else names[class_id]
             class_name = normalize_specialist_label(class_name)
-            if source == 'accident' or class_name in ('accident', 'jaywalker'):
+            if (source == 'accident' and class_name != 'non_accident') or class_name in ('accident', 'jaywalker'):
                 # The supplied checkpoint also predicts vehicles and jaywalkers.
                 # Only its accident class may enter incident confirmation.
                 normalized = str(class_name).strip().casefold()
@@ -152,7 +153,7 @@ class YOLODetector:
                     raw_accident_scores.append(confidence)
                 else:
                     continue
-            threshold = SETTINGS.get('accident_model_confidence', .3) if class_name == 'possible_accident' else self.confidence_threshold
+            threshold = SETTINGS.get('accident_model_confidence', .3) if class_name in ('possible_accident', 'non_accident') else self.confidence_threshold
             if class_name == 'possible_jaywalking':
                 threshold = SETTINGS.get('jaywalking_confidence', .65)
             if class_name == 'emergency_vehicle':
@@ -174,6 +175,10 @@ class YOLODetector:
                 'source': ('violation' if class_name == 'possible_jaywalking' else
                            'accident' if class_name == 'possible_accident' else source),
             })
+        # Non-accident is a background class, never a displayed detection.
+        # Do not let a separate overlapping background box veto an accident
+        # prediction already accepted by the model's confidence/NMS policy.
+        detections = [d for d in detections if d['class_name'] != 'non_accident']
         if (source == 'accident' or (source == 'custom' and self.include_violations)) and time.monotonic()-getattr(self, '_accident_log_at', 0) >= 5:
             self._accident_log_at = time.monotonic()
             self.logger.info('Accident inference: boxes_above_threshold=%d top_confidence=%.3f accepted=%d threshold=%.2f',
