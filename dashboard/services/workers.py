@@ -18,8 +18,15 @@ from dashboard.utils.paths import get_data_path
 LOGGER = logging.getLogger(__name__)
 
 
-def prepare_capture_frame(frame):
-    """Bound capture copies while preserving the original aspect ratio."""
+def prepare_capture_frame(frame, source=None):
+    """Orient phone streams before all analysis, then bound capture copies."""
+    phone_source = (
+        isinstance(source, int) and source in range(5, 9)
+        or isinstance(source, str)
+        and source.lower().startswith(('rtsp://', 'http://', 'https://'))
+    )
+    if phone_source and frame.shape[0] > frame.shape[1]:
+        frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
     h, w = frame.shape[:2]
     if max(w, h) > 960:
         scale = 960 / max(w, h)
@@ -260,7 +267,7 @@ class DashboardWorkers:
                     cap, retry_at = None, time.monotonic() + 2
                     continue
                 # Bound inference and preview copies, keeping the aspect ratio.
-                frame = prepare_capture_frame(frame)
+                frame = prepare_capture_frame(frame, lane.source)
                 sequence += 1
                 self.store.publish_frame(lane_id, FramePacket(generation, sequence, time.monotonic(), frame))
                 if is_file:
