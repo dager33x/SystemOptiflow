@@ -151,13 +151,13 @@ def configured_accident_confirmation():
     from dashboard.utils.app_config import SETTINGS
     confidence = SETTINGS.get('accident_confirmation_confidence', .8)
     return AccidentConfirmation(
-        confidence=confidence, continuation_confidence=SETTINGS.get('accident_model_confidence', .6),
+        confidence=confidence, continuation_confidence=SETTINGS.get('accident_continuation_confidence', .5),
         support_before_seed=True, evidence_window=max(20.,
             SETTINGS.get('accident_model_min_frames', 4) * SETTINGS.get('accident_model_max_gap', 10.)),
         hold_seconds=SETTINGS.get('accident_model_hold_seconds', 2.5),
         min_frames=SETTINGS.get('accident_model_min_frames', 4),
         max_gap=SETTINGS.get('accident_model_max_gap', 10.), clear_seconds=30.,
         stationary_fraction=SETTINGS.get('accident_stationary_fraction', .25),
-        strong_confidence=SETTINGS.get('accident_strong_confidence', .85),
+        strong_confidence=SETTINGS.get('accident_strong_confidence'),
         strong_min_frames=3, strong_hold_seconds=.5,
-        immediate_confidence=None)
+        immediate_confidence=SETTINGS.get('accident_model_immediate_confidence'))

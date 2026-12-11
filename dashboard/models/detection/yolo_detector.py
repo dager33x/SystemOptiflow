@@ -22,6 +22,25 @@ def normalize_specialist_label(label):
             'z_jaywalker': 'jaywalker', 'z_tricycle': 'tricycle'}.get(label, label)
 
 
+def filter_accident_conflicts(detections):
+    """Reject accident boxes when stronger normal-scene evidence covers them."""
+    normal = [d for d in detections if d['class_name'] == 'non_accident']
+    def contradicts(accident, other):
+        a, b = accident['bbox'], other['bbox']
+        accident_area = max(0., a[2]-a[0]) * max(0., a[3]-a[1])
+        normal_area = max(0., b[2]-b[0]) * max(0., b[3]-b[1])
+        intersection = max(0., min(a[2], b[2])-max(a[0], b[0])) * max(0., min(a[3], b[3])-max(a[1], b[1]))
+        # A normal vehicle inside a larger crash scene is not contradictory.
+        # Veto only when both predictions describe almost the same region.
+        return (other['confidence'] - accident['confidence'] >= .05 - 1e-9
+                and accident_area > 0 and .5 * accident_area <= normal_area <= 2 * accident_area
+                and intersection >= .85 * accident_area)
+    return [d for d in detections if d['class_name'] != 'non_accident'
+            and (d['class_name'] != 'possible_accident' or not any(
+                contradicts(d, other)
+                for other in normal))]
+
+
 def has_vehicle_context(accident, vehicles):
     """Reject isolated accident boxes on captions/background without a vehicle.
 
@@ -175,10 +194,9 @@ class YOLODetector:
                 'source': ('violation' if class_name == 'possible_jaywalking' else
                            'accident' if class_name == 'possible_accident' else source),
             })
-        # Non-accident is a background class, never a displayed detection.
-        # Do not let a separate overlapping background box veto an accident
-        # prediction already accepted by the model's confidence/NMS policy.
-        detections = [d for d in detections if d['class_name'] != 'non_accident']
+        # Competing normal-scene evidence must be considered before discarding
+        # the background class. Unrelated nearby vehicles cannot veto a crash.
+        detections = filter_accident_conflicts(detections)
         if (source == 'accident' or (source == 'custom' and self.include_violations)) and time.monotonic()-getattr(self, '_accident_log_at', 0) >= 5:
             self._accident_log_at = time.monotonic()
             self.logger.info('Accident inference: boxes_above_threshold=%d top_confidence=%.3f accepted=%d threshold=%.2f',

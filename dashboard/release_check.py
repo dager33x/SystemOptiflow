@@ -36,6 +36,30 @@ def run(output_directory):
         probe.unlink()
         report['checks'].append('bundled resources and writable user data')
 
+        # Run the same persistence path inside the frozen executable, offline.
+        import tempfile
+        from dashboard.controllers.accident_controller import AccidentController
+        from dashboard.controllers.violation_controller import ViolationController
+        from dashboard.utils.app_config import SETTINGS
+        report['accident_settings'] = {key: value for key, value in SETTINGS.items()
+                                       if key.startswith('accident_')}
+        assert SETTINGS['accident_confirmation_confidence'] == .60
+        assert SETTINGS['accident_model_immediate_confidence'] == .80
+        for cls, save, read, upload in (
+            (AccidentController, 'report_accident', 'get_incidents', '_upload_accident'),
+            (ViolationController, 'save_violation', 'get_logs', '_upload_violation'),
+        ):
+            with tempfile.TemporaryDirectory(dir=output) as folder:
+                records = cls(None)
+                records._app_path = lambda *parts: str(Path(folder).joinpath(*parts))
+                setattr(records, upload, lambda *args: None)
+                getattr(records, save)(0, frame=np.zeros((32, 32, 3), np.uint8))
+                row = getattr(records, read)(include_database=False)[0]
+                assert Path(row['image_url']).is_file()
+                assert row['images'][0]['data'].startswith('data:image/jpeg;base64,')
+        report['checks'].append('accident thresholds and durable incident/violation screenshots')
+
+
         app = QApplication.instance() or QApplication([])
         app.setApplicationName('SystemOptiflow Release Check')
         # The offscreen Qt platform does not discover Windows system fonts.

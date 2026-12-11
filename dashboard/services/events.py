@@ -173,7 +173,6 @@ class EventRecorder:
                 or not result.captured_at <= result.completed_at <= now
                 or now-result.completed_at > 2 or now-result.captured_at > 10):
             return
-        self.accident_tokens[lane_id] = token
         evidence_lane = replace(lane, result=result)
         self._record_incidents(lane_id, evidence_lane, result.frame, result.detections, ())
         for box, confidence in self.jaywalkers[lane_id].observe(
@@ -188,6 +187,8 @@ class EventRecorder:
             self.violation_count += 1
             self._notify('violation', lane_id, 'Possible jaywalking',
                          'Repeated model predictions identified a pedestrian region. Review the evidence.')
+
+        self.accident_tokens[lane_id] = token
 
     def _record_incidents(self, lane_id, lane, frame, learned_detections, candidates,
                           *, candidate_reasons=None):
@@ -211,7 +212,6 @@ class EventRecorder:
                    if d.get('class_name') == 'possible_accident'
                    and d.get('source') == 'accident'
                    and d.get('specialist_confirmed', False)
-                   and d.get('new_accident', False)
                    and d.get('confidence', 0) >= SETTINGS.get('accident_model_confidence', .3)
                    and not recent(normalized(d['bbox']))]
         if learned:

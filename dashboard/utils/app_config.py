@@ -26,17 +26,19 @@ SETTINGS = {
     "enable_automatic_incident_logging": True, # Log each detected accident with duplicate suppression
     "emergency_model_file": "opti-model.pt", # Emergency labels only; never normal vehicle boxes
     "enable_motion_incident_alerts": False, # Legacy motion heuristic; use trained model for alerts
-    "enable_collision_motion_detection": True, # Approach/contact/deceleration checks from fresh YOLO26 frames
+    "enable_collision_motion_detection": False, # Motion alone cannot classify an accident
     "incident_min_confidence": 0.65, # Higher threshold for incident tracks than traffic counting
     "incident_stop_seconds": 2.0,   # Sustained stop AFTER an observed approach/contact
     "accident_model_file": "opti-model.pt", # Accident-only callers use the same specialist checkpoint
-    "accident_model_confidence": 0.35, # Accept fresh specialist model predictions
-    "accident_preview_confidence": 0.35,
-    "accident_confirmation_confidence": 0.35,
-    "accident_model_hold_seconds": 0.0, # Model-driven: no additional temporal delay
-    "accident_model_min_frames": 1,
+    "accident_model_confidence": 0.35, # Preserve candidates before temporal filtering
+    "accident_preview_confidence": 0.60,
+    "accident_confirmation_confidence": 0.60, # At least one strong observation
+    "accident_continuation_confidence": 0.50, # Matching followup may be less confident
+    "accident_model_hold_seconds": 0.25, # Brief impacts need not persist for two seconds
+    "accident_model_min_frames": 2,
     "accident_model_max_gap": 10.0, # Four CPU cameras can take 7-8 seconds per round
-    "accident_model_immediate_confidence": None,
+    "accident_model_immediate_confidence": 0.80, # Strong brief impacts need not survive another camera round
+    "accident_strong_confidence": None, # No shortcut around temporal confirmation
     "accident_stationary_fraction": None, # Moving impacts are valid model predictions
     "accident_require_vehicle_context": False, # Specialist does not depend on regular vehicle detections
     

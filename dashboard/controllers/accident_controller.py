@@ -1,6 +1,7 @@
 # controllers/accident_controller.py
 from dashboard.models.database import TrafficDB
 from dashboard.utils.async_utils import run_in_background
+from dashboard.utils.evidence import encode_evidence, merge_cached_evidence
 from dashboard.models.local_incidents import LocalIncidents
 from dashboard.models.incident_workflow import normalize_incident
 from dashboard.models.user import User
@@ -28,13 +29,14 @@ class AccidentController:
     def _app_path(self, *parts):
         from dashboard.utils.paths import get_data_path
         return get_data_path(*parts)
-    
+
     def report_accident(self, lane: int, severity: str = "Moderate", description: str = "Detected by AI", frame=None):
         """Persist evidence locally before scheduling a potentially slow upload."""
         import cv2
         import os
         from datetime import datetime
 
+        images = encode_evidence(frame)
         image_url = None
 
         if frame is not None:
@@ -49,7 +51,7 @@ class AccidentController:
             except Exception as e:
                 print(f"Error saving accident screenshot: {e}")
 
-        saved = self._save_to_local_fallback(lane, severity, description, image_url)
+        saved = self._save_to_local_fallback(lane, severity, description, image_url, images)
         self._upload_accident(saved['accident_id'], lane, severity, description, image_url)
         return saved['accident_id']
 
@@ -99,6 +101,7 @@ class AccidentController:
         for row in self._get_local_incidents():
             uploaded = row.get('_remote_id')
             if uploaded in remote_ids:
+                merge_cached_evidence(next(item for item in incidents if item.get('accident_id') == uploaded), row)
                 continue
             if uploaded:
                 row = dict(row, _local_id=row['accident_id'], accident_id=uploaded,
@@ -150,7 +153,7 @@ class AccidentController:
         except Exception:
             pass
 
-    def _save_to_local_fallback(self, lane, severity, description, image_url=None):
+    def _save_to_local_fallback(self, lane, severity, description, image_url=None, images=None):
         from datetime import datetime, timezone
         new_log = {
             "lane": lane,
@@ -159,7 +162,8 @@ class AccidentController:
             "description": description,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "status": "Saved locally",
-            "image_url": image_url
+            "image_url": image_url,
+            "images": images or []
         }
 
         return self.local_records.append(new_log)

@@ -55,7 +55,7 @@ def main():
     manifest = {
         'branch': subprocess.check_output(['git', 'branch', '--show-current'], text=True).strip(),
         'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
-        'uncommitted_source': bool(subprocess.check_output(['git', 'status', '--porcelain'], text=True).strip()),
+        'uncommitted_source': bool(subprocess.check_output(['git', 'status', '--porcelain', '--', '.', ':(exclude)accident_logs_local.json', ':(exclude)accident_image_mapping.json'], text=True).strip()),
         'checks': result['checks'],
         'dependencies': {name: version(name) for name in ('pyinstaller', 'PySide6', 'torch', 'torchvision', 'ultralytics', 'supabase')},
     }

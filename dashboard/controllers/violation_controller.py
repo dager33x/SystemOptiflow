@@ -1,6 +1,7 @@
 # controllers/violation_controller.py
 from dashboard.models.database import TrafficDB
 from dashboard.utils.async_utils import run_in_background
+from dashboard.utils.evidence import encode_evidence, merge_cached_evidence
 from dashboard.models.local_violations import LocalViolations
 
 class ViolationController:
@@ -15,16 +16,17 @@ class ViolationController:
     def _app_path(self, *parts):
         from dashboard.utils.paths import get_data_path
         return get_data_path(*parts)
-    
+
     def save_violation(self, lane, violation_type="Red Light Violation", frame=None):
         """Save locally now; a database outage must not delay the event log."""
         import cv2
         import os
         from datetime import datetime
-        
+
         vehicle_id = None  # UUID column: untracked vehicles have no database ID.
+        images = encode_evidence(frame)
         image_url = None
-        
+
         # Save screenshot locally if frame is provided
         if frame is not None:
             try:
@@ -38,7 +40,7 @@ class ViolationController:
             except Exception as e:
                 print(f"Error saving violation screenshot: {e}")
 
-        saved = self._save_to_local_fallback(lane, violation_type, vehicle_id, image_url)
+        saved = self._save_to_local_fallback(lane, violation_type, vehicle_id, image_url, images)
         self._upload_violation(saved['violation_id'], lane, violation_type, vehicle_id, image_url)
         return saved['violation_id']
 
@@ -52,14 +54,14 @@ class ViolationController:
                 self.local_records.mark_uploaded(local_id, result)
         except Exception:
             pass # Fallback
-            
+
     def get_logs(self, include_database=True):
         """Get recent violation logs (from DB or local)"""
         try:
             logs = [dict(row) for row in self.db.get_recent_violations(limit=50)] if self.db and include_database else []
         except Exception:
             logs = []
-            
+
         # Merge local images mapped by violation_id
         import os
         import json
@@ -76,11 +78,15 @@ class ViolationController:
                         log["image_url"] = image_map[vid]
             except Exception:
                 pass
-                
+
         remote_ids = {row['violation_id'] for row in logs if row.get('violation_id')}
-        logs.extend(dict(row, _local_id=row.get('violation_id'),
-                         violation_id=row.get('_remote_id') or row.get('violation_id'))
-                    for row in self._get_local_logs() if row.get('_remote_id') not in remote_ids)
+        for row in self._get_local_logs():
+            uploaded = row.get('_remote_id')
+            if uploaded in remote_ids:
+                merge_cached_evidence(next(item for item in logs if item.get('violation_id') == uploaded), row)
+            else:
+                logs.append(dict(row, _local_id=row.get('violation_id'),
+                                 violation_id=uploaded or row.get('violation_id')))
         logs = [dict(row, timestamp=row.get('timestamp') or row.get('created_at') or '') for row in logs]
         return sorted(logs, key=lambda row: row['timestamp'], reverse=True)
 
@@ -112,7 +118,7 @@ class ViolationController:
                 os.remove(file_path)
             except Exception as e:
                 pass
-                
+
         # Clear screenshot directory
         screenshot_dir = self._app_path("screenshots", "violations")
         if os.path.exists(screenshot_dir):
@@ -127,18 +133,19 @@ class ViolationController:
             return self.db.clear_violations()
         return True
 
-    def _save_to_local_fallback(self, lane, v_type, v_id, image_url=None):
+    def _save_to_local_fallback(self, lane, v_type, v_id, image_url=None, images=None):
         from datetime import datetime, timezone
-        
+
         new_log = {
             "lane": lane,
             "violation_type": v_type,
             "vehicle_id": v_id,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "status": "Saved locally",
-            "image_url": image_url
+            "image_url": image_url,
+            "images": images or []
         }
-        
+
         return self.local_records.append(new_log)
 
     def _get_local_logs(self):
