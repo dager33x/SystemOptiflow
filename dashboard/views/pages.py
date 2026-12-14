@@ -632,7 +632,7 @@ class RecordsPage(TablePage):
         self.kind, self.db, self.controller, self.user = kind, db, controller, user
         columns = {'issues': [('title', 'Title'), ('priority', 'Priority'), ('status', 'Status'), ('author_name', 'Author'), ('created_at', 'Created (local)')],
                    'incidents': [('timestamp', 'Time'), ('lane', 'Lane'), ('severity', 'Severity'), ('description', 'Description')],
-                   'violations': [('timestamp', 'Time (local)'), ('lane', 'Lane'), ('violation_type', 'Violation'), ('vehicle_id', 'Vehicle')]}
+                   'violations': [('timestamp', 'Time'), ('lane', 'Lane'), ('violation_type', 'Violation'), ('vehicle_id', 'Vehicle')]}
         super().__init__({'issues': 'Issue Reports', 'incidents': 'Incident History', 'violations': 'Violation Logs'}[kind], columns[kind], runner)
         button('View details', self.details, self.actions)
         self.table.cellDoubleClicked.connect(lambda row, col: self.details())
@@ -1093,10 +1093,16 @@ class RecordsPage(TablePage):
                 'detection_confidence', 'vehicle_type', 'vehicle_class',
             ):
                 continue
+            if self.kind == 'violations' and (
+                key.startswith('_')
+                or key in ('status', 'local_id', 'violation_id', 'storage')
+            ):
+                continue
             label = (
                 'Vehicle' if self.kind == 'violations' and key == 'vehicle_id'
                 else 'Created At (local)' if self.kind == 'issues' and key == 'created_at'
-                else 'Time (local)' if key == 'timestamp' and self.kind in ('incidents', 'violations')
+                else 'Detected (local)' if key == 'timestamp' and self.kind == 'incidents'
+                else 'Time' if key == 'timestamp' and self.kind == 'violations'
                 else str(key).replace('_', ' ').title()
             )
             value = self.display_value(row, key)

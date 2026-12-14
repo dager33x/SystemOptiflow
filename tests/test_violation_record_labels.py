@@ -108,10 +108,20 @@ class ViolationRecordLabelTests(unittest.TestCase):
             {'timestamp': timestamp, 'lane': 0, 'violation_type': 'Red Light Violation',
              'vehicle_id': None},
         ])
-        self.assertEqual(self.page.table.horizontalHeaderItem(0).text(), 'Time (local)')
+        self.assertEqual(self.page.table.horizontalHeaderItem(0).text(), 'Time')
         self.assertEqual(self.page.table.item(0, 0).text(), expected)
-        details = self.page.record_document(self.page.rows[0], [])
-        self.assertIn(f'<b>Time (local):</b> {expected}', details)
+        details = self.page.record_document(
+            {
+                **self.page.rows[0],
+                'status': 'Saved locally',
+                'violation_id': 'local-123',
+                '_local_id': 'local-123',
+                '_storage': 'local',
+            },
+            [],
+        )
+        self.assertIn(f'<b>Time:</b> {expected}', details)
+        self.assertNotIn('local', details.casefold())
 
         incidents = IncidentPage(
             db=SimpleNamespace(),
