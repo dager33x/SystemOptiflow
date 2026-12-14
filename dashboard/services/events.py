@@ -66,7 +66,12 @@ class EventRecorder:
             cv2.rectangle(evidence, (x1, y1), (x2, y2), (56, 50, 255), 2)
             cv2.putText(evidence, 'RED LIGHT - STOP LINE CROSSED', (12, 28),
                         cv2.FONT_HERSHEY_SIMPLEX, .6, (56, 50, 255), 2)
-            self.violations.save_violation(lane_id, 'Red Light Violation', evidence)
+            self.violations.save_violation(
+                lane_id,
+                'Red Light Violation',
+                evidence,
+                vehicle_type=detection.get('class_name'),
+            )
             self.violation_count += 1
             self._notify('violation', lane_id, 'Red-light violation',
                          'A vehicle crossed the stop line during a red signal.')
@@ -220,6 +225,34 @@ class EventRecorder:
             for box, confidence in learned:
                 x1, y1, x2, y2 = map(round, box)
                 cv2.rectangle(evidence, (x1, y1), (x2, y2), (0, 165, 255), 3)
+                label = f'Accident {confidence:.0%}'
+                (label_width, label_height), baseline = cv2.getTextSize(
+                    label, cv2.FONT_HERSHEY_SIMPLEX, .55, 2
+                )
+                padding = 4
+                label_x = max(0, min(x1, w - label_width - 2 * padding))
+                label_y = y1 - label_height - baseline - 2 * padding
+                if label_y < 32:
+                    label_y = min(h - label_height - baseline - 2 * padding, y2 + 2)
+                label_y = max(0, label_y)
+                cv2.rectangle(
+                    evidence,
+                    (label_x, label_y),
+                    (label_x + label_width + 2 * padding,
+                     label_y + label_height + baseline + 2 * padding),
+                    (0, 165, 255),
+                    -1,
+                )
+                cv2.putText(
+                    evidence,
+                    label,
+                    (label_x + padding, label_y + padding + label_height),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    .55,
+                    (0, 0, 0),
+                    2,
+                    cv2.LINE_AA,
+                )
             cv2.putText(evidence, 'POSSIBLE ACCIDENT - REVIEW REQUIRED', (12, 28),
                         cv2.FONT_HERSHEY_SIMPLEX, .55, (0, 165, 255), 2)
             self.accidents.report_accident(lane_id, 'Moderate',

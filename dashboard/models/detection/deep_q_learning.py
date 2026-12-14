@@ -53,11 +53,10 @@ ACTION_SIZE = 5        # Switch L0, L1, L2, L3, Extend
 # Vehicle weights for congestion calculation
 VEHICLE_WEIGHTS = {
     'motorcycle':       1.0,
-    'bicycle':          1.0,
-    'jeepney':          1.0,  # Preserve its previous fallback weight
     'car':              2.0,
     'bus':              3.0,
     'truck':            3.0,
+    'tricycle':         2.0,
     'emergency_vehicle':0.0,
     'accident':         0.0,
     'pedestrian_violation': 0.0
@@ -66,7 +65,7 @@ DEFAULT_WEIGHT = 2.0
 
 # Timing (seconds)
 MIN_BUFFER_TIME      = 10    # hard minimum green — no switch allowed before this
-NORMAL_MIN_GREEN     = 15    # minimum green for each NS/EW phase
+NORMAL_MIN_GREEN     = 60    # normal green duration for each NS/EW phase
 MAX_GREEN_NORMAL     = 120   # adaptive ceiling for heavy traffic
 MAX_GREEN_EMERGENCY  = 20    # emergency priority is two 10-second attempts
 YELLOW_TIME          = 5
@@ -156,15 +155,23 @@ class TrafficStateBuilder:
         """Sum vehicle weights, ignoring non-vehicle classes."""
         total = 0.0
         for det in detections:
-            cls = det.get('class_name')
-            total += VEHICLE_WEIGHTS.get(cls, 0.0)
+            cls = det.get('class_name', 'car')
+            if cls not in {
+                'emergency_vehicle', 'accident', 'z_accident',
+                'pedestrian_violation', 'z_jaywalker',
+            }:
+                total += VEHICLE_WEIGHTS.get(cls, 1.0)
         return total
 
     @staticmethod
     def calculate_green_time(weighted_count: float, has_accident: bool, has_violation: bool) -> int:
         """Calculate green time extension based on proportional congestion count."""
-        # Continuous allocation: two cars get 21s; twenty cars get 79s.
-        base_time = float(NORMAL_MIN_GREEN) + 1.6 * max(0.0, weighted_count)
+        if weighted_count >= 40:
+            base_time = 80.0 + ((weighted_count - 40.0) * 1.5)
+        elif weighted_count >= 25:
+            base_time = 60.0 + ((weighted_count - 25.0) / 15.0) * 20.0
+        else:
+            base_time = float(NORMAL_MIN_GREEN)
 
         # Accident restricted mode penalty -> reduce green extension
         if has_accident:
@@ -174,7 +181,7 @@ class TrafficStateBuilder:
         if has_violation:
             base_time -= 5
 
-        # Capped securely between NORMAL_MIN_GREEN (10s/15s) and MAX_GREEN_NORMAL (60s)
+        # Keep the allocation between the configured normal and maximum green times.
         return max(NORMAL_MIN_GREEN, min(int(base_time), MAX_GREEN_NORMAL))
 
     @staticmethod

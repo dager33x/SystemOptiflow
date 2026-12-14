@@ -6,7 +6,7 @@ import time
 from dashboard.models.stop_line import StopLine
 from dashboard.models.emergency_confirmation import EmergencyConfirmation
 from dashboard.models.accident_confirmation import configured_accident_confirmation
-from dashboard.models.detection.vehicle_classes import QUEUE_VEHICLE_CLASSES
+from dashboard.models.detection.vehicle_classes import QUEUE_VEHICLE_CLASSES, VEHICLE_CLASSES
 
 
 DIRECTIONS = ('North', 'South', 'East', 'West')
@@ -95,6 +95,46 @@ def accident_detections(lane, now):
         return ()
     return tuple(d for d in result.detections if d.get('class_name') == 'possible_accident'
                  and d.get('source') == 'accident')
+
+
+def filter_motorcycle_only_accidents(detections, vehicle_detections):
+    """Reject a motorcycle accident box without contact from another vehicle."""
+    motorcycles = [d for d in vehicle_detections
+                   if d.get('class_name') == 'motorcycle' and len(d.get('bbox', ())) == 4]
+    other_vehicles = [d for d in vehicle_detections
+                      if d.get('class_name') in VEHICLE_CLASSES
+                      and d.get('class_name') != 'motorcycle'
+                      and len(d.get('bbox', ())) == 4]
+
+    def overlap_of_smaller_region(first, second):
+        first_box, second_box = first['bbox'], second['bbox']
+        first_area = max(0., first_box[2]-first_box[0]) * max(0., first_box[3]-first_box[1])
+        second_area = max(0., second_box[2]-second_box[0]) * max(0., second_box[3]-second_box[1])
+        if first_area <= 0 or second_area <= 0:
+            return 0.
+        intersection = (
+            max(0., min(first_box[2], second_box[2])-max(first_box[0], second_box[0]))
+            * max(0., min(first_box[3], second_box[3])-max(first_box[1], second_box[1]))
+        )
+        return intersection / min(first_area, second_area)
+
+    kept = []
+    for detection in detections:
+        if detection.get('class_name') != 'possible_accident':
+            kept.append(detection)
+            continue
+        matching_motorcycles = [
+            motorcycle for motorcycle in motorcycles
+            if overlap_of_smaller_region(detection, motorcycle) >= .5
+        ]
+        vehicle_contact = any(
+            overlap_of_smaller_region(motorcycle, vehicle) >= .05
+            for motorcycle in matching_motorcycles
+            for vehicle in other_vehicles
+        )
+        if not matching_motorcycles or vehicle_contact:
+            kept.append(detection)
+    return kept
 
 
 def active_detections(lane, now, max_frame_age=1.0, max_result_age=2.0, max_capture_age=10.0):
@@ -234,6 +274,15 @@ class DashboardStore:
                 if accident:
                     gate = self._accident_gates[lane]
                     detections = self._emergency_gates[lane].filter(packet)
+                    vehicle_result = old.result
+                    if (packet.frame is not None and vehicle_result is not None
+                            and vehicle_result.generation == packet.generation
+                            and vehicle_result.frame is not None
+                            and vehicle_result.frame.shape[:2] == packet.frame.shape[:2]
+                            and abs(vehicle_result.captured_at-packet.captured_at) <= 3.):
+                        detections = tuple(filter_motorcycle_only_accidents(
+                            detections, vehicle_result.detections
+                        ))
                     candidates = tuple(d for d in detections if d.get('class_name') == 'possible_accident'
                                        and d.get('source') == 'accident')
                     if packet.frame is None:

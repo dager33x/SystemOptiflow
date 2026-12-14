@@ -2,18 +2,181 @@
 import csv
 import html
 import base64
+import hashlib
+import json
+import logging
+import math
+import time
+import re
+import mimetypes
+import binascii
 from io import BytesIO
+from datetime import datetime, timezone
 from PIL import Image, ImageOps
 from pathlib import Path
-from PySide6.QtCore import Qt, QUrl, QRectF, QSize
-from PySide6.QtGui import QPixmap, QPainter, QColor, QTextDocument, QTextCursor
+from PySide6.QtCore import Qt, QUrl, QRectF, QSize, QSizeF, QPointF, QByteArray, QBuffer, QIODevice, QMarginsF
+from PySide6.QtGui import (
+    QPixmap, QPainter, QColor, QPen, QTextDocument, QTextCursor,
+    QPageLayout, QImage,
+)
+from PySide6.QtPdf import QPdfDocument
+from PySide6.QtPdfWidgets import QPdfView
 from PySide6.QtPrintSupport import QPrinter
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QLineEdit,
     QTextEdit, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
-    QMessageBox, QFileDialog, QAbstractItemView, QListWidget, QListWidgetItem, QSplitter)
+    QMessageBox, QFileDialog, QAbstractItemView, QListWidget, QListWidgetItem, QSplitter,
+    QFrame, QGridLayout, QTabWidget)
 from dashboard.views.widgets import LANE_NAMES
 from dashboard.models.user import User
+from dashboard.utils.paths import get_data_path
+
+LOGGER = logging.getLogger(__name__)
+
+
+def lane_display_name(value):
+    label = str(value) if value not in (None, '') else '—'
+    local_suffix = ' (local)'
+    if label.casefold().endswith(local_suffix):
+        label = label[:-len(local_suffix)].rstrip()
+
+    lane_index = None
+    if isinstance(value, int) and not isinstance(value, bool):
+        lane_index = value
+    elif label.isdigit():
+        lane_index = int(label)
+    if lane_index is not None and 0 <= lane_index < len(LANE_NAMES):
+        return LANE_NAMES[lane_index]
+    return label
+
+
+def local_timestamp_label(value):
+    if value in (None, ''):
+        return '—'
+    try:
+        instant = (
+            value if isinstance(value, datetime)
+            else datetime.fromisoformat(str(value).strip().replace('Z', '+00:00'))
+        )
+    except ValueError:
+        return str(value)
+    if instant.tzinfo is None:
+        instant = instant.replace(tzinfo=timezone.utc)
+    return instant.astimezone().strftime('%Y-%m-%d %H:%M:%S')
+
+
+def model_detection_summary(row, attachments):
+    fields = ('violation_type', 'detection_type', 'class_name', 'category',
+              'issue_type', 'report_type', 'title', 'description')
+    text = ' '.join(str(row.get(key) or '') for key in fields)
+    text += ' ' + ' '.join(str(item.get('name') or '') for item in attachments)
+    normalized = text.casefold()
+
+    if 'jaywalk' in normalized or 'pedestrian' in normalized:
+        return 'Jaywalking detected by the Model'
+    if any(term in normalized for term in ('accident', 'collision', 'crash')):
+        confidence = None
+        for key in ('accident_confidence', 'model_confidence',
+                    'detection_confidence', 'confidence'):
+            value = row.get(key)
+            if isinstance(value, bool) or value in (None, ''):
+                continue
+            percentage_text = str(value).strip()
+            is_percentage = percentage_text.endswith('%')
+            try:
+                confidence = float(percentage_text.rstrip('%').strip())
+            except ValueError:
+                confidence = None
+            if confidence is not None:
+                if not is_percentage and 0 <= confidence <= 1:
+                    confidence *= 100
+                if 0 <= confidence <= 100:
+                    break
+                confidence = None
+
+        if confidence is None:
+            for key in ('description', 'title'):
+                match = re.search(
+                    r'(?<!\d)(\d{1,3}(?:\.\d+)?)\s*%',
+                    str(row.get(key) or ''),
+                )
+                if match:
+                    confidence = float(match.group(1))
+                    break
+
+        if confidence is not None:
+            return f'Accident {confidence:.0f}% detected by the Model'
+        return 'Accident detected by the Model'
+    if 'violation' in normalized or 'red light' in normalized:
+        return 'Violation detected by the Model'
+    return ''
+
+
+def attachment_type_label(attachments):
+    types = []
+    image_extensions = {'.jpg', '.jpeg', '.jfif', '.png', '.webp'}
+    for attachment in attachments:
+        mime = str(attachment.get('mime') or '').casefold()
+        extension = Path(attachment.get('name') or '').suffix.casefold()
+        if mime == 'application/pdf' or extension == '.pdf':
+            kind = 'PDF'
+        elif mime.startswith('image/') or extension in image_extensions:
+            kind = 'Image'
+        else:
+            kind = 'Unknown'
+        if kind not in types:
+            types.append(kind)
+    return ', '.join(types) if types else 'No attachment'
+
+
+def has_pdf_attachment(attachments):
+    return any(
+        str(attachment.get('mime') or '').casefold() == 'application/pdf'
+        or Path(attachment.get('name') or '').suffix.casefold() == '.pdf'
+        for attachment in attachments
+    )
+
+
+def attachment_capture_time(attachments):
+    timestamp_pattern = re.compile(
+        r'(?P<date>\d{4}-\d{2}-\d{2})T'
+        r'(?P<hour>\d{2})-(?P<minute>\d{2})-(?P<second>\d{2})'
+        r'(?:-(?P<microsecond>\d{1,6}))?'
+        r'(?P<offset>Z|[+-]\d{2}-\d{2})?'
+    )
+    for attachment in attachments:
+        match = timestamp_pattern.search(Path(attachment.get('name') or '').stem)
+        if not match:
+            continue
+        offset = match.group('offset') or ''
+        if offset and offset != 'Z':
+            offset = offset[:3] + ':' + offset[4:]
+        timestamp = (
+            f"{match.group('date')}T{match.group('hour')}:"
+            f"{match.group('minute')}:{match.group('second')}"
+        )
+        if match.group('microsecond'):
+            timestamp += '.' + match.group('microsecond')
+        return local_timestamp_label(timestamp + offset)
+    return ''
+
+
+def violation_vehicle_label(row):
+    violation = str(row.get('violation_type') or '').casefold()
+    vehicle_type = str(
+        row.get('vehicle_type') or row.get('vehicle_class') or ''
+    ).strip().casefold().replace('-', '_').replace(' ', '_')
+    if ('jaywalk' in violation or 'pedestrian' in violation
+            or vehicle_type in ('person', 'pedestrian', 'none_vehicle')):
+        return 'Non-vehicle (Person)'
+    if vehicle_type in (
+        'emergency_vehicle', 'ambulance', 'fire_truck', 'police_vehicle',
+        'police_car',
+    ):
+        return 'Emergency vehicle'
+    if vehicle_type:
+        return vehicle_type.replace('_', ' ').title()
+    return 'Unknown vehicle'
 
 
 def button(text, callback, layout):
@@ -24,7 +187,7 @@ def button(text, callback, layout):
 
 
 class EvidenceImage(QWidget):
-    """Fit the original evidence image to the resizable review area."""
+    """Scale evidence to a large, responsive preview without distorting it."""
     def __init__(self, pixmap):
         super().__init__()
         self.original = pixmap
@@ -34,16 +197,68 @@ class EvidenceImage(QWidget):
         return QSize(680, 400)
 
     def image_rect(self):
-        size = self.original.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+        if self.original.isNull() or self.width() <= 0 or self.height() <= 0:
+            return QRectF()
+        size = self.original.size().scaled(
+            self.size(), Qt.AspectRatioMode.KeepAspectRatio
+        )
         return QRectF((self.width()-size.width())/2, (self.height()-size.height())/2,
                       size.width(), size.height())
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), self.palette().window())
         if not self.original.isNull():
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.setClipRect(self.rect())
             painter.drawPixmap(self.image_rect(), self.original, QRectF(self.original.rect()))
+
+
+class EvidenceAttachmentViewer(QTabWidget):
+    """Preview image and PDF report evidence in one consistent viewer."""
+    def __init__(self, attachments, parent=None):
+        super().__init__(parent)
+        self.attachments = attachments
+        self.documents = []
+        self.buffers = []
+        for attachment in attachments:
+            name = attachment.get('name') or 'Attachment'
+            if attachment.get('error'):
+                page = QLabel(attachment['error'])
+                page.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            elif attachment.get('mime', '').startswith('image/'):
+                pixmap = QPixmap()
+                if pixmap.loadFromData(attachment['payload']):
+                    page = EvidenceImage(pixmap)
+                else:
+                    page = QLabel(f'Could not preview image: {name}')
+                    page.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            elif attachment.get('mime') == 'application/pdf':
+                document = QPdfDocument(self)
+                buffer = QBuffer(self)
+                buffer.setData(QByteArray(attachment['payload']))
+                if not buffer.open(QIODevice.OpenModeFlag.ReadOnly):
+                    page = QLabel(f'Could not open PDF: {name}')
+                    page.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                else:
+                    document.load(buffer)
+                    if document.status() == QPdfDocument.Status.Ready:
+                        page = QPdfView()
+                        page.setDocument(document)
+                        page.setZoomMode(QPdfView.ZoomMode.FitInView)
+                        page.setPageMode(QPdfView.PageMode.MultiPage)
+                        self.documents.append(document)
+                        self.buffers.append(buffer)
+                    else:
+                        page = QLabel(f'Could not render PDF: {name}')
+                        page.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            else:
+                page = QLabel(f'Unsupported attachment type: {name}')
+                page.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.addTab(page, name)
+
+    def current_attachment(self):
+        index = self.currentIndex()
+        return self.attachments[index] if 0 <= index < len(self.attachments) else None
 
 
 class ReportDetailsText(QTextEdit):
@@ -85,14 +300,14 @@ class ReportDetailsText(QTextEdit):
 
 
 class ReportImages(QWidget):
-    """Optional report attachments, stored with the report for other computers."""
+    """Optional image and PDF attachments stored with the report."""
     def __init__(self):
         super().__init__()
         self.images = []
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
-        self.summary = QLabel('No images attached · Up to 5 images, 5 MB each')
+        self.summary = QLabel('No attachments · Up to 5 files, 5 MB each')
         self.summary.setObjectName('hint')
         layout.addWidget(self.summary)
         self.list = QListWidget()
@@ -101,7 +316,7 @@ class ReportImages(QWidget):
         self.list.hide()
         layout.addWidget(self.list)
         actions = QHBoxLayout()
-        self.upload = button('Add images…', self.choose, actions)
+        self.upload = button('Add images/PDFs…', self.choose, actions)
         self.remove_button = button('Remove selected', self.remove, actions)
         self.remove_button.setEnabled(False)
         self.list.currentRowChanged.connect(lambda row: self.remove_button.setEnabled(row >= 0))
@@ -110,26 +325,37 @@ class ReportImages(QWidget):
 
     def refresh(self):
         count = len(self.images)
-        self.summary.setText(f'{count} of 5 images attached · PNG, JPG or WebP · 5 MB each'
-                             if count else 'No images attached · PNG, JPG or WebP · 5 MB each')
+        self.summary.setText(f'{count} of 5 attachments · PNG, JPG, WebP or PDF · 5 MB each'
+                             if count else 'No attachments · PNG, JPG, WebP or PDF · 5 MB each')
         self.list.setVisible(count > 0)
         self.upload.setEnabled(count < 5)
         self.remove_button.setEnabled(self.list.currentRow() >= 0)
 
     def choose(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, 'Upload report images', '',
-                                               'Images (*.png *.PNG *.jpg *.JPG *.jpeg *.JPEG *.jfif *.JFIF *.webp *.WEBP);;All files (*)')
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            'Upload report attachments',
+            '',
+            'Images and PDFs (*.png *.PNG *.jpg *.JPG *.jpeg *.JPEG *.jfif *.JFIF *.webp *.WEBP *.pdf *.PDF);;All files (*)',
+        )
         for filename in paths:
             if len(self.images) >= 5:
-                QMessageBox.warning(self, 'Image limit', 'You can attach up to 5 images.')
+                QMessageBox.warning(self, 'Attachment limit', 'You can attach up to 5 files.')
                 break
             try:
                 path = Path(filename)
                 if path.stat().st_size > 5 * 1024 * 1024:
-                    raise ValueError('Each image must be 5 MB or smaller.')
+                    raise ValueError('Each attachment must be 5 MB or smaller.')
                 raw = path.read_bytes()
                 if len(raw) > 5 * 1024 * 1024:
-                    raise ValueError('Each image must be 5 MB or smaller.')
+                    raise ValueError('Each attachment must be 5 MB or smaller.')
+                if path.suffix.lower() == '.pdf':
+                    if not raw.startswith(b'%PDF-'):
+                        raise ValueError('This file is not a valid PDF.')
+                    source = 'data:application/pdf;base64,' + base64.b64encode(raw).decode('ascii')
+                    self.images.append({'name': path.name, 'data': source})
+                    self.list.addItem(QListWidgetItem(path.name))
+                    continue
                 # Decode JPEGs independently of Qt image plugins, including
                 # CMYK camera exports, and honor phone-photo orientation.
                 with Image.open(BytesIO(raw)) as image:
@@ -153,7 +379,7 @@ class ReportImages(QWidget):
                 item.setIcon(QIcon(pixmap))
                 self.list.addItem(item)
             except (OSError, ValueError, Image.DecompressionBombError) as error:
-                QMessageBox.warning(self, 'Cannot attach image', str(error))
+                QMessageBox.warning(self, 'Cannot attach file', str(error))
         self.refresh()
 
     def remove(self):
@@ -239,7 +465,7 @@ class NewIssueDialog(QDialog):
         self.priority.currentIndexChanged.connect(lambda index: self.priority_hint.setText(hints[index]))
         self.priority_hint.setText(hints[0])
         layout.addSpacing(6)
-        label('Supporting images · Optional')
+        label('Supporting files · Optional')
         self.attachments = ReportImages()
         layout.addWidget(self.attachments)
         self.error = QLabel('')
@@ -291,7 +517,7 @@ def form(parent, title, fields, allow_images=False):
         layout.addRow(label, control)
     attachments = ReportImages() if allow_images else None
     if attachments is not None:
-        layout.addRow('Images', attachments)
+        layout.addRow('Attachments', attachments)
     actions = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
     actions.accepted.connect(dialog.accept)
     actions.rejected.connect(dialog.reject)
@@ -367,14 +593,17 @@ class TablePage(QWidget):
     def filter_rows(self):
         query = self.search.text().lower()
         self.visible_rows = [row for row in self.rows if self.include_row(row) and
-                            query in ' '.join(str(row.get(k, '')) for k, _ in self.columns).lower()]
+                            query in ' '.join(str(self.display_value(row, k)) for k, _ in self.columns).lower()]
         self.table.setRowCount(len(self.visible_rows))
         for i, row in enumerate(self.visible_rows):
             for j, (key, _) in enumerate(self.columns):
-                self.table.setItem(i, j, QTableWidgetItem(str(row.get(key, ''))))
+                self.table.setItem(i, j, QTableWidgetItem(str(self.display_value(row, key))))
 
     def include_row(self, row):
         return True
+
+    def display_value(self, row, key):
+        return row.get(key, '')
 
     def selected(self):
         index = self.table.currentRow()
@@ -391,7 +620,7 @@ class TablePage(QWidget):
                     writer = csv.writer(stream)
                     writer.writerow([label for _, label in self.columns])
                     for row in self.visible_rows:
-                        values = [str(row.get(key, '')) for key, _ in self.columns]
+                        values = [str(self.display_value(row, key)) for key, _ in self.columns]
                         writer.writerow(["'"+v if v.startswith(('=', '+', '-', '@')) else v for v in values])
                 self.status.setText('Exported ' + path)
             except OSError as error:
@@ -401,9 +630,9 @@ class TablePage(QWidget):
 class RecordsPage(TablePage):
     def __init__(self, kind, db, controller, user, runner):
         self.kind, self.db, self.controller, self.user = kind, db, controller, user
-        columns = {'issues': [('title', 'Title'), ('priority', 'Priority'), ('status', 'Status'), ('author_name', 'Author'), ('created_at', 'Created')],
+        columns = {'issues': [('title', 'Title'), ('priority', 'Priority'), ('status', 'Status'), ('author_name', 'Author'), ('created_at', 'Created (local)')],
                    'incidents': [('timestamp', 'Time'), ('lane', 'Lane'), ('severity', 'Severity'), ('description', 'Description')],
-                   'violations': [('timestamp', 'Time'), ('lane', 'Lane'), ('violation_type', 'Violation'), ('vehicle_id', 'Vehicle')]}
+                   'violations': [('timestamp', 'Time (local)'), ('lane', 'Lane'), ('violation_type', 'Violation'), ('vehicle_id', 'Vehicle')]}
         super().__init__({'issues': 'Issue Reports', 'incidents': 'Incident History', 'violations': 'Violation Logs'}[kind], columns[kind], runner)
         button('View details', self.details, self.actions)
         self.table.cellDoubleClicked.connect(lambda row, col: self.details())
@@ -411,6 +640,38 @@ class RecordsPage(TablePage):
             button('New report', self.create_report, self.actions)
         elif kind != 'incidents' and user.get('role') == 'admin':
             button('Clear records', self.clear_records, self.actions)
+
+    def filter_rows(self):
+        super().filter_rows()
+        if self.kind != 'issues':
+            return
+        colors = {
+            'low': ('#0b2f24', '#14c997'),
+            'medium': ('#33290f', '#ffbf00'),
+            'high': ('#351414', '#ff4d57'),
+            'critical': ('#431219', '#ff6670'),
+        }
+        for row_index, row in enumerate(self.visible_rows):
+            background, foreground = colors.get(
+                str(row.get('priority', '')).strip().lower(), ('#172337', '#e6edf5'))
+            for column in range(self.table.columnCount()):
+                item = self.table.item(row_index, column)
+                item.setBackground(QColor(background))
+                item.setForeground(QColor(foreground))
+
+    def display_value(self, row, key):
+        value = row.get(key, '')
+        if key == 'timestamp' and self.kind in ('incidents', 'violations'):
+            return local_timestamp_label(value)
+        if self.kind != 'violations':
+            if self.kind == 'issues' and key == 'created_at':
+                return local_timestamp_label(value)
+            return value
+        if key == 'lane':
+            return lane_display_name(value)
+        if key == 'vehicle_id':
+            return violation_vehicle_label(row)
+        return value
 
     def refresh_local(self):
         """Show newly saved events without waiting for a network request."""
@@ -473,103 +734,658 @@ class RecordsPage(TablePage):
         dialog = QDialog(self)
         dialog.setWindowTitle('Record details')
         dialog.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
-        dialog.resize(760, 650)
+        dialog.setMinimumSize(780, 560)
+        dialog.resize(1100, 720)
         layout = QVBoxLayout(dialog)
-        document = self.record_document(row)
+        attachments = self._record_attachments(row)
+        document = self.record_document(row, attachments)
         text = ReportDetailsText()
         text.setHtml(document)
-        layout.addWidget(text, 1)
-        source = row.get('image_url')
-        if source:
-            path = Path(source)
-            if not path.is_file():
-                path = Path(__file__).resolve().parents[2] / source
-            if path.is_file():
-                path = path.resolve()
-                preview = EvidenceImage(QPixmap(str(path)))
-                splitter = QSplitter(Qt.Orientation.Vertical)
-                splitter.setChildrenCollapsible(False)
-                layout.removeWidget(text)
-                splitter.addWidget(text)
-                splitter.addWidget(preview)
-                splitter.setStretchFactor(0, 1)
-                splitter.setStretchFactor(1, 3)
-                splitter.setSizes([170, 430])
-                layout.addWidget(splitter, 1)
-                document += f'<img src="{html.escape(path.as_uri())}" width="580">'
-            else:
-                layout.addWidget(QLabel('Screenshot is not available on this computer.'))
+        viewer = None
+        if attachments:
+            splitter = QSplitter(Qt.Orientation.Vertical)
+            splitter.setChildrenCollapsible(False)
+            splitter.addWidget(text)
+            viewer = EvidenceAttachmentViewer(attachments)
+            splitter.addWidget(viewer)
+            text.setMinimumHeight(120)
+            text.setMaximumHeight(180)
+            viewer.setMinimumSize(360, 280)
+            splitter.setStretchFactor(0, 0)
+            splitter.setStretchFactor(1, 1)
+            splitter.setSizes([180, 620])
+            layout.addWidget(splitter, 1)
+        else:
+            layout.addWidget(text, 1)
         actions = QHBoxLayout()
         def export_pdf():
-            path, _ = QFileDialog.getSaveFileName(dialog, 'Save PDF', 'optiflow-record.pdf', 'PDF (*.pdf)')
+            default_name = self._record_filename(self.kind, row, '.pdf')
+            path, _ = QFileDialog.getSaveFileName(dialog, 'Save PDF', default_name, 'PDF (*.pdf)')
             if path:
                 printer = QPrinter(QPrinter.PrinterMode.HighResolution)
                 printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
                 printer.setOutputFileName(path)
-                report = QTextDocument()
-                report.setHtml(document)
-                report.print_(printer)
+                try:
+                    self._export_pdf(printer, document, attachments)
+                except (ValueError, RuntimeError) as error:
+                    QMessageBox.warning(dialog, 'Export failed', str(error))
         button('Export PDF', export_pdf, actions)
+        if viewer is not None:
+            download = button(
+                'Download image',
+                lambda: self._download_attachment(dialog, viewer.current_attachment(), row),
+                actions,
+            )
+
+            def update_download_button(index):
+                attachment = viewer.attachments[index] if 0 <= index < len(viewer.attachments) else None
+                can_download = bool(attachment and 'payload' in attachment)
+                download.setEnabled(can_download)
+                download.setText(
+                    'Download PDF'
+                    if attachment and attachment.get('mime') == 'application/pdf'
+                    else 'Download image'
+                )
+
+            viewer.currentChanged.connect(update_download_button)
+            update_download_button(viewer.currentIndex())
         button('Close', dialog.accept, actions)
         layout.addLayout(actions)
+        dialog.showMaximized()
         dialog.exec()
 
-    def record_document(self, row):
-        return '<h1>Optiflow — Record details</h1>' + ''.join(
-            f'<p><b>{html.escape(str(key).replace("_", " ").title())}:</b> {html.escape(str(value))}</p>'
-            for key, value in row.items() if key not in ('image_url', 'images')) + ''.join(
-                f'<p>{html.escape(str(image.get("name", "Image")))}</p>'
-                f'<img src="{html.escape(image["data"], quote=True)}" width="580">'
-                for image in (row.get('images') or [])
-                if isinstance(image, dict) and str(image.get('data', '')).startswith('data:image/jpeg;base64,'))
+    @staticmethod
+    def _build_export_document(record_html, attachments):
+        document = QTextDocument()
+        base_font_size = document.defaultFont().pointSizeF()
+        text_increase = 3
+        body_font_size = base_font_size + text_increase
+        default_font = document.defaultFont()
+        default_font.setPointSizeF(body_font_size)
+        document.setDefaultFont(default_font)
+        document.setDocumentMargin(16)
+        record_html = (
+            record_html
+            .replace(
+                '<h1>',
+                f'<p style="font-size: {base_font_size * 2 + text_increase:g}pt; font-weight: bold;">',
+            )
+            .replace('</h1>', '</p>')
+            .replace(
+                '<h2>',
+                f'<p style="font-size: {base_font_size * 1.5 + text_increase:g}pt; font-weight: bold;">',
+            )
+            .replace('</h2>', '</p>')
+        )
+        document.setHtml(
+            '<html><body style="color: #111111; background-color: #ffffff;">'
+            + record_html + RecordsPage._attachment_export_html(attachments)
+            + '</body></html>'
+        )
+        return document
+
+    @staticmethod
+    def _export_pdf(printer, record_html, attachments):
+        image_attachments = [
+            item for item in attachments if item.get('mime', '').startswith('image/')
+        ]
+        if not image_attachments:
+            RecordsPage._build_export_document(record_html, attachments).print_(printer)
+            return
+
+        try:
+            with Image.open(BytesIO(image_attachments[0]['payload'])) as image:
+                orientation = (
+                    QPageLayout.Orientation.Landscape
+                    if image.width >= image.height
+                    else QPageLayout.Orientation.Portrait
+                )
+        except (OSError, Image.DecompressionBombError) as error:
+            raise ValueError(f'Could not read the evidence image: {error}') from error
+
+        printer.setPageOrientation(orientation)
+        printer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Point)
+        page = printer.pageLayout().paintRect(QPageLayout.Unit.Point)
+        page_width = page.width() * 96 / 72
+        page_height = page.height() * 96 / 72
+        image_size = (
+            max(1, round(page.width() * 150 / 72)),
+            max(1, round(page.height() * 150 / 72)),
+        )
+        painter = QPainter(printer)
+        if not painter.isActive():
+            raise RuntimeError('Could not start writing the PDF.')
+        try:
+            for index, attachment in enumerate(image_attachments):
+                try:
+                    with Image.open(BytesIO(attachment['payload'])) as image:
+                        image = ImageOps.exif_transpose(image).convert('RGB')
+                        image = ImageOps.fit(
+                            image,
+                            image_size,
+                            method=Image.Resampling.LANCZOS,
+                        )
+                        image_data = BytesIO()
+                        image.save(image_data, format='JPEG', quality=92)
+                except (OSError, Image.DecompressionBombError) as error:
+                    name = attachment.get('name') or 'evidence image'
+                    raise ValueError(f'Could not prepare {name}: {error}') from error
+                if index and not printer.newPage():
+                    raise RuntimeError('Could not start the next evidence page.')
+                evidence = QImage.fromData(image_data.getvalue())
+                if evidence.isNull():
+                    raise ValueError(f'Could not render {attachment.get("name") or "evidence image"}.')
+                painter.drawImage(QRectF(0, 0, printer.width(), printer.height()), evidence)
+
+            if not printer.newPage():
+                raise RuntimeError('Could not start the record details page.')
+            details = RecordsPage._build_export_document(
+                record_html,
+                [item for item in attachments if not item.get('mime', '').startswith('image/')],
+            )
+            details.setPageSize(QSizeF(page_width, page_height))
+            scale = printer.resolution() / 96
+            for page_index in range(details.pageCount()):
+                if page_index and not printer.newPage():
+                    raise RuntimeError('Could not start the next record details page.')
+                painter.save()
+                painter.fillRect(
+                    QRectF(0, 0, printer.width(), printer.height()),
+                    QColor('#ffffff'),
+                )
+                painter.scale(scale, scale)
+                painter.translate(0, -page_index * page_height)
+                details.drawContents(
+                    painter,
+                    QRectF(0, page_index * page_height, page_width, page_height),
+                )
+                painter.restore()
+        finally:
+            painter.end()
+
+    @staticmethod
+    def _record_attachments(row):
+        attachments = []
+        seen = set()
+
+        def append(name, mime, payload):
+            fingerprint = hashlib.sha256(payload).digest()
+            if fingerprint in seen:
+                return
+            seen.add(fingerprint)
+            attachments.append({
+                'name': name,
+                'mime': mime,
+                'payload': payload,
+            })
+
+        for item in row.get('attachments') or row.get('images') or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get('name') or 'Attachment')
+            data = item.get('data')
+            if not isinstance(data, str):
+                continue
+            header, separator, encoded = data.partition(',')
+            if not separator or not header.startswith('data:') or ';base64' not in header:
+                attachments.append({'name': name, 'error': f'Cannot read attachment: {name}'})
+                continue
+            mime = header[5:].split(';', 1)[0].lower()
+            if mime != 'application/pdf' and not mime.startswith('image/'):
+                attachments.append({'name': name, 'error': f'Unsupported attachment type: {name}'})
+                continue
+            try:
+                append(name, mime, base64.b64decode(encoded, validate=True))
+            except (ValueError, binascii.Error):
+                attachments.append({'name': name, 'error': f'Cannot read attachment: {name}'})
+
+        source = row.get('image_url')
+        if source:
+            source = str(source)
+            if source.startswith('data:'):
+                header, separator, encoded = source.partition(',')
+                try:
+                    mime = header[5:].split(';', 1)[0].lower()
+                    if not separator or ';base64' not in header:
+                        raise ValueError('Invalid data URL')
+                    append('Evidence image', mime, base64.b64decode(encoded, validate=True))
+                except (ValueError, binascii.Error):
+                    attachments.append({'name': 'Evidence image', 'error': 'Cannot read evidence image.'})
+            else:
+                path = Path(QUrl(source).toLocalFile()) if source.startswith('file:') else Path(source)
+                if not path.is_file():
+                    path = Path(__file__).resolve().parents[2] / path
+                if path.is_file():
+                    mime = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
+                    try:
+                        append(path.name, mime, path.read_bytes())
+                    except OSError:
+                        attachments.append({'name': path.name, 'error': f'Cannot read attachment: {path.name}'})
+                else:
+                    attachments.append({
+                        'name': path.name or 'Evidence image',
+                        'error': 'Evidence file is not available on this computer.',
+                    })
+        return attachments
+
+    @staticmethod
+    def _attachment_export_html(attachments):
+        if not attachments:
+            return ''
+        content = []
+        for attachment in attachments:
+            name = html.escape(attachment.get('name') or 'Attachment')
+            if attachment.get('error'):
+                content.append(
+                    '<div style="page-break-before: always;">'
+                    f'<h1>Evidence</h1><p>{name}: {html.escape(attachment["error"])}</p></div>'
+                )
+                continue
+            mime = attachment['mime']
+            if mime.startswith('image/'):
+                data = base64.b64encode(attachment['payload']).decode('ascii')
+                source = f'data:{mime};base64,{data}'
+                content.append(
+                    '<div style="page-break-before: always;">'
+                    f'<h1>Evidence</h1><p>{name}</p>'
+                    f'<img src="{html.escape(source, quote=True)}" width="700"></div>'
+                )
+            elif mime == 'application/pdf':
+                content.append(
+                    '<div style="page-break-before: always;">'
+                    f'<h1>Evidence</h1><p>PDF attachment: {name}</p></div>'
+                )
+            else:
+                content.append(
+                    '<div style="page-break-before: always;">'
+                    f'<h1>Evidence</h1><p>Attachment: {name}</p></div>'
+                )
+        return ''.join(content)
+
+    @staticmethod
+    def _download_category(kind, row):
+        if kind == 'incidents':
+            return 'accident'
+        if kind == 'violations':
+            violation = str(row.get('violation_type') or 'violation')
+            slug = '_'.join(
+                ''.join(char.lower() if char.isalnum() else ' ' for char in violation).split()
+            )
+            return slug or 'violation'
+
+        record_text = ' '.join(
+            str(row.get(key) or '')
+            for key in ('category', 'issue_type', 'report_type', 'title', 'description', 'violation_type')
+        ).casefold()
+        if 'jaywalk' in record_text:
+            return 'jaywalking'
+        if any(term in record_text for term in ('accident', 'collision', 'crash')):
+            return 'accident'
+        if 'violation' in record_text:
+            return 'violation'
+        title = str(row.get('title') or 'issue_report')
+        slug = '_'.join(
+            ''.join(char.lower() if char.isalnum() else ' ' for char in title).split()
+        )
+        return slug or 'issue_report'
+
+    @staticmethod
+    def _download_timestamp(row):
+        value = row.get('timestamp') or row.get('created_at') or row.get('detected_at')
+        if value:
+            try:
+                instant = (
+                    value if isinstance(value, datetime)
+                    else datetime.fromisoformat(
+                        str(value).strip().replace('Z', '+00:00')
+                    )
+                )
+                if instant.tzinfo is None:
+                    instant = instant.replace(tzinfo=timezone.utc)
+                return instant.astimezone().strftime('%Y-%m-%d_%H-%M-%S')
+            except ValueError:
+                value = str(value)
+        else:
+            value = datetime.now().astimezone().strftime('%Y-%m-%d_%H-%M-%S')
+        return ''.join(
+            char if char.isalnum() or char in '-_+' else '-'
+            for char in value
+        ).strip('-') or 'unknown-date'
+
+    @classmethod
+    def _record_filename(cls, kind, row, extension):
+        return (
+            f'{cls._download_category(kind, row)}_'
+            f'{cls._download_timestamp(row)}{extension}'
+        )
+
+    def _download_attachment(self, parent, attachment, row=None):
+        if not attachment or 'payload' not in attachment:
+            return
+        row = row or {}
+        mime = attachment.get('mime', '')
+        default_extension = mimetypes.guess_extension(mime) or ''
+        extension = Path(attachment.get('name') or '').suffix or default_extension
+        name = self._record_filename(self.kind, row, extension)
+        file_filter = (
+            'PDF files (*.pdf);;All files (*)'
+            if mime == 'application/pdf'
+            else 'Image files (*.png *.jpg *.jpeg *.webp);;All files (*)'
+        )
+        path, _ = QFileDialog.getSaveFileName(parent, 'Download attachment', name, file_filter)
+        if not path:
+            return
+        if not Path(path).suffix and default_extension:
+            path += default_extension
+        try:
+            Path(path).write_bytes(attachment['payload'])
+            self.status.setText(f'Downloaded attachment: {path}')
+        except OSError as error:
+            QMessageBox.warning(parent, 'Download failed', str(error))
+
+    def record_document(self, row, attachments=None):
+        attachments = attachments if attachments is not None else self._record_attachments(row)
+        fields = []
+        for key, value in row.items():
+            if key in (
+                'image_url', 'images', 'attachments', 'pdf_attachment',
+                'confidence', 'model_confidence', 'accident_confidence',
+                'detection_confidence', 'vehicle_type', 'vehicle_class',
+            ):
+                continue
+            label = (
+                'Vehicle' if self.kind == 'violations' and key == 'vehicle_id'
+                else 'Created At (local)' if self.kind == 'issues' and key == 'created_at'
+                else 'Time (local)' if key == 'timestamp' and self.kind in ('incidents', 'violations')
+                else str(key).replace('_', ' ').title()
+            )
+            value = self.display_value(row, key)
+            fields.append(
+                f'<p><b>{html.escape(label)}:</b> {html.escape(str(value))}</p>'
+            )
+        pdf_attachment = has_pdf_attachment(attachments)
+        if not (self.kind == 'issues' and pdf_attachment):
+            detection = model_detection_summary(row, attachments)
+            if detection:
+                fields.append(f'<p><b>Model detection:</b> {html.escape(detection)}</p>')
+        if not pdf_attachment:
+            fields.append(
+                f'<p><b>Attachment type:</b> {html.escape(attachment_type_label(attachments))}</p>'
+            )
+        capture_time = attachment_capture_time(attachments)
+        if capture_time:
+            fields.append(
+                f'<p><b>Evidence captured (local):</b> {html.escape(capture_time)}</p>'
+            )
+        return '<h1>Optiflow — Record details</h1>' + ''.join(fields)
 
 
-class TrafficChart(QWidget):
+class TrafficBarChart(QWidget):
     def __init__(self):
         super().__init__()
         self.counts = [0]*4
-        self.setMinimumHeight(240)
+        self.setMinimumHeight(260)
 
     def paintEvent(self, event):
         painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor('#172337'))
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        width = self.width()/4
-        maximum = max(10, max(self.counts))
-        for i, count in enumerate(self.counts):
-            height = (self.height()-70)*count/maximum
-            x = int(i*width+width*.23)
-            painter.fillRect(x, int(self.height()-40-height), int(width*.54), int(height), QColor('#3987ff'))
-            painter.setPen(QColor('#b9cce4'))
-            painter.drawText(x, self.height()-15, LANE_NAMES[i])
-            painter.drawText(x, int(self.height()-48-height), str(count))
+        plot = self.rect().adjusted(48, 18, -14, -34)
+        maximum = max(5, int(math.ceil(max(self.counts, default=0) / 5) * 5))
+        painter.setFont(self.font())
+        for step in range(6):
+            value = maximum * step / 5
+            y = plot.bottom() - plot.height() * step / 5
+            painter.setPen(QPen(QColor('#29374c'), 1))
+            painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+            painter.setPen(QColor('#71839b'))
+            painter.drawText(QRectF(0, y-9, 40, 18), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                             str(round(value)))
+        colors = ('#12a8e0', '#3987ff', '#10b981', '#f59e0b')
+        cell_width = plot.width() / 4
+        bar_width = min(54, cell_width * .56)
+        names = ('North', 'South', 'East', 'West')
+        for index, count in enumerate(self.counts):
+            x = plot.left() + cell_width * (index + .5)
+            height = plot.height() * count / maximum
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(colors[index]))
+            painter.drawRect(QRectF(x-bar_width/2, plot.bottom()-height, bar_width, height))
+            painter.setPen(QColor('#dce6f3'))
+            painter.drawText(QRectF(x-cell_width/2, plot.bottom()-height-23, cell_width, 20),
+                             Qt.AlignmentFlag.AlignCenter, str(count))
+            painter.setPen(QColor('#8294aa'))
+            painter.drawText(QRectF(x-cell_width/2, plot.bottom()+7, cell_width, 22),
+                             Qt.AlignmentFlag.AlignCenter, names[index])
+
+
+class TrafficHistoryChart(QWidget):
+    WINDOW_SECONDS = 24 * 60 * 60
+
+    def __init__(self):
+        super().__init__()
+        self.samples = []
+        self.now = time.time()
+        self.setMinimumHeight(260)
+
+    def set_samples(self, samples, now):
+        self.samples, self.now = samples, now
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor('#172337'))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        plot = self.rect().adjusted(52, 18, -16, -36)
+        visible = [sample for sample in self.samples
+                   if self.now - self.WINDOW_SECONDS <= sample['timestamp'] <= self.now]
+        maximum = max(5, int(math.ceil(max((sample['load'] for sample in visible), default=0) / 5) * 5))
+        for step in range(6):
+            value = maximum * step / 5
+            y = plot.bottom() - plot.height() * step / 5
+            painter.setPen(QPen(QColor('#29374c'), 1))
+            painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+            painter.setPen(QColor('#71839b'))
+            painter.drawText(QRectF(0, y-9, 44, 18), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                             str(round(value)))
+        for step in range(5):
+            x = plot.left() + plot.width() * step / 4
+            painter.setPen(QPen(QColor('#202d41'), 1))
+            painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
+            label = 'Now' if step == 4 else (datetime.fromtimestamp(
+                self.now - self.WINDOW_SECONDS + self.WINDOW_SECONDS * step / 4
+            ).strftime('%I %p').lstrip('0'))
+            painter.setPen(QColor('#8294aa'))
+            painter.drawText(QRectF(x-36, plot.bottom()+8, 72, 20),
+                             Qt.AlignmentFlag.AlignCenter, label)
+        if not visible:
+            painter.setPen(QColor('#8294aa'))
+            painter.drawText(plot, Qt.AlignmentFlag.AlignCenter, 'Traffic history will appear as live data is collected.')
+            return
+        points = []
+        for sample in visible:
+            fraction = (sample['timestamp'] - (self.now - self.WINDOW_SECONDS)) / self.WINDOW_SECONDS
+            x = plot.left() + plot.width() * fraction
+            y = plot.bottom() - plot.height() * sample['load'] / maximum
+            points.append(QPointF(x, y))
+        painter.setPen(QPen(QColor('#3987ff'), 3))
+        for first, second in zip(points, points[1:]):
+            painter.drawLine(first, second)
+        painter.setBrush(QColor('#3987ff'))
+        painter.setPen(Qt.PenStyle.NoPen)
+        for point in points:
+            painter.drawEllipse(point, 2.5, 2.5)
+
+
+class TrafficMetricCard(QFrame):
+    def __init__(self, title, color):
+        super().__init__()
+        self.setStyleSheet('QFrame { background: #172337; border: 1px solid #293a52; border-radius: 12px; }')
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(17, 12, 17, 12)
+        caption = QLabel(title)
+        caption.setStyleSheet('background: transparent; color: #8193aa; font-weight: 600;')
+        layout.addWidget(caption)
+        self.value = QLabel('—')
+        self.value.setStyleSheet(f'background: transparent; font-size: 25px; font-weight: 700; color: {color};')
+        layout.addWidget(self.value)
+        self.setMinimumHeight(92)
+
+
+class TrafficChartPanel(QFrame):
+    def __init__(self, title, chart):
+        super().__init__()
+        self.setStyleSheet('QFrame { background: #172337; border: 1px solid #293a52; border-radius: 12px; }')
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 10)
+        heading = QLabel(title)
+        heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        heading.setStyleSheet('font-size: 14px; font-weight: 700; background: transparent;')
+        layout.addWidget(heading)
+        layout.addWidget(chart, 1)
 
 
 class TrafficPage(QWidget):
-    def __init__(self, controller):
+    SAMPLE_INTERVAL = 5 * 60
+    HISTORY_WINDOW = 24 * 60 * 60
+
+    def __init__(self, controller, history_path=None):
         super().__init__()
         self.controller = controller
+        self.history_path = Path(history_path or get_data_path('traffic_history.json'))
+        self.history = self._load_history()
+        self.violations_today = 0
+        self._last_violation_refresh = float('-inf')
+        self.metrics = {}
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(30, 26, 30, 26)
-        title = QLabel('Traffic Reports')
-        title.setObjectName('title')
+        layout.setContentsMargins(28, 24, 28, 24)
+        layout.setSpacing(14)
+        title = QLabel('Traffic Analysis Report')
+        title.setStyleSheet('font-size: 23px; font-weight: 700;')
         layout.addWidget(title)
-        layout.addWidget(QLabel('Live queue counts by approach'))
-        self.summary = QLabel()
-        self.summary.setStyleSheet('font-size: 20px; padding: 20px 0;')
-        layout.addWidget(self.summary)
-        self.chart = TrafficChart()
-        layout.addWidget(self.chart, 1)
+        subtitle = QLabel('Live lane queues and locally recorded 24-hour vehicle counts.')
+        subtitle.setStyleSheet('color: #8193aa;')
+        layout.addWidget(subtitle)
+
+        metrics_row = QGridLayout()
+        metrics_row.setSpacing(10)
+        metric_specs = (
+            ('active', 'Active Cameras', '#12a8e0'),
+            ('load', 'Total Traffic Load', '#10b981'),
+            ('busiest', 'Busiest Lane', '#f59e0b'),
+            ('violations', 'Violations Today', '#ff4d57'),
+        )
+        for index, (key, label, color) in enumerate(metric_specs):
+            card = TrafficMetricCard(label, color)
+            self.metrics[key] = card.value
+            metrics_row.addWidget(card, 0, index)
+            metrics_row.setColumnStretch(index, 1)
+        layout.addLayout(metrics_row)
+
+        charts = QGridLayout()
+        charts.setSpacing(12)
+        self.lane_chart = TrafficBarChart()
+        self.history_chart = TrafficHistoryChart()
+        charts.addWidget(TrafficChartPanel('Current Volume (by Lane)', self.lane_chart), 0, 0)
+        charts.addWidget(TrafficChartPanel('Traffic Volume (Last 24 Hours)', self.history_chart), 0, 1)
+        charts.setColumnStretch(0, 1)
+        charts.setColumnStretch(1, 2)
+        layout.addLayout(charts, 1)
         self.phase = QLabel()
+        self.phase.setStyleSheet('color: #8193aa;')
         layout.addWidget(self.phase)
 
     def update_live(self, lanes):
-        counts = [lane.vehicles for lane in lanes]
-        self.chart.counts = counts
-        self.chart.update()
-        busiest = LANE_NAMES[counts.index(max(counts))] if sum(counts) else 'None'
-        recorder = self.controller.workers.recorder
-        self.summary.setText(f'Vehicles: {sum(counts)}     Busiest: {busiest}     Session violations: {recorder.violation_count if recorder else 0}')
+        now_monotonic = time.monotonic()
+        now = time.time()
+        counts = [
+            max(0, int(lane.vehicles))
+            if lane.source != 'off' and lane.frame is not None
+            and 0 <= now_monotonic - lane.frame.captured_at <= 1 else 0
+            for lane in lanes
+        ]
+        active = sum(
+            lane.source not in ('off', 'simulation') and lane.frame is not None
+            and 0 <= now_monotonic - lane.frame.captured_at <= 1
+            for lane in lanes
+        )
+        total = sum(counts)
+        busiest = LANE_NAMES[counts.index(max(counts))].split()[0] if total else '—'
+        self.lane_chart.counts = counts
+        self.lane_chart.update()
+        self._record_sample(now, total)
+        self.history_chart.set_samples(self.history, now)
+        if now_monotonic - self._last_violation_refresh >= 30:
+            self._refresh_violation_count(now_monotonic)
+        self.metrics['active'].setText(f'{active}/4')
+        self.metrics['load'].setText(str(total))
+        self.metrics['busiest'].setText(busiest)
+        self.metrics['violations'].setText(str(self.violations_today))
         self.phase.setText(self.controller.store.summary()[3])
+
+    def _load_history(self):
+        now = time.time()
+        try:
+            rows = json.loads(self.history_path.read_text(encoding='utf-8'))
+            if not isinstance(rows, list):
+                raise ValueError('Traffic history must be a JSON list.')
+            history = []
+            for row in rows:
+                try:
+                    timestamp = float(row['timestamp'])
+                    load = int(row['load'])
+                except (KeyError, TypeError, ValueError):
+                    LOGGER.warning('Skipping an invalid traffic history sample.')
+                    continue
+                if load >= 0 and now - self.HISTORY_WINDOW <= timestamp <= now:
+                    history.append({'timestamp': timestamp, 'load': load})
+            return sorted(history, key=lambda sample: sample['timestamp'])
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError) as error:
+            LOGGER.warning('Could not load traffic history from %s: %s', self.history_path, error)
+            return []
+
+    def _record_sample(self, now, total):
+        if self.history and now - self.history[-1]['timestamp'] < self.SAMPLE_INTERVAL:
+            return
+        self.history.append({'timestamp': now, 'load': total})
+        cutoff = now - self.HISTORY_WINDOW
+        self.history = [sample for sample in self.history if sample['timestamp'] >= cutoff]
+        self.history_chart.set_samples(self.history, now)
+        temporary = self.history_path.with_suffix('.json.tmp')
+        try:
+            self.history_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(json.dumps(self.history), encoding='utf-8')
+            temporary.replace(self.history_path)
+        except OSError:
+            LOGGER.exception('Could not save traffic history to %s', self.history_path)
+
+    def _refresh_violation_count(self, now_monotonic):
+        self._last_violation_refresh = now_monotonic
+        violation_controller = getattr(self.controller, 'violations', None)
+        if violation_controller is None:
+            recorder = getattr(getattr(self.controller, 'workers', None), 'recorder', None)
+            self.violations_today = recorder.violation_count if recorder else 0
+            return
+        today = datetime.now().astimezone().date()
+        try:
+            rows = violation_controller.local_records.read()
+            count = 0
+            for row in rows:
+                value = row.get('timestamp') or row.get('created_at')
+                if not value:
+                    continue
+                try:
+                    timestamp = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+                except ValueError:
+                    LOGGER.warning('Skipping a violation with an invalid timestamp.')
+                    continue
+                if timestamp.astimezone().date() == today:
+                    count += 1
+            self.violations_today = count
+        except (OSError, ValueError):
+            LOGGER.exception('Could not read local violations for the traffic report.')
 
 
 class UsersPage(TablePage):

@@ -8,9 +8,9 @@ GREEN -> YELLOW -> ALL_RED -> opposite GREEN.
 During normal GREEN, the active parallel pair runs together:
 North/South or East/West. The opposite pair stays RED.
 
-Emergency priority is an overlay. It pauses the normal synchronized cycle,
-warns the current green movement with YELLOW, gives the detected emergency
-lane GREEN by itself, then resumes the saved NS/EW countdown.
+Emergency priority pauses the normal synchronized cycle, serves confirmed
+emergency lanes in detection order with yellow handoffs, and resumes the saved
+NS/EW countdown after no confirmed emergency remains.
 """
 
 import logging
@@ -44,11 +44,14 @@ PHASE_MAIN_LANES = {
     PHASE_EW: [2, 3],
 }
 MAX_RED_DISPLAY_SECONDS = 199.0
+RED_QUEUE_ACCELERATION_THRESHOLD = 25.0
+RED_QUEUE_ACCELERATION_RATE = 0.5
 EMERGENCY_ATTEMPTS = 2
 EMERGENCY_ATTEMPT_SECONDS = 10.0
 EMERGENCY_PRIORITY_SECONDS = EMERGENCY_ATTEMPTS * EMERGENCY_ATTEMPT_SECONDS
-EMERGENCY_OBSERVATION_SECONDS = 1.5
+EMERGENCY_OBSERVATION_SECONDS = 2.0
 EMERGENCY_CLEAR_WARNING_SECONDS = 5.0
+EMERGENCY_HANDOFF_WARNING_SECONDS = 5.0
 
 
 class TrafficLightController:
@@ -88,9 +91,10 @@ class TrafficLightController:
         self.active_main_lanes = list(PHASE_MAIN_LANES[self.active_phase])
         self.secondary_lane = None
         self.secondary_state = "OFF"
-        self.current_phase = "all_red"
+        self.current_phase = "green"
         self.phase_start_time = time.time()
-        self.phase_duration = float(ALL_RED_TIME)
+        self._last_phase_timer_update = self.phase_start_time
+        self.phase_duration = float(NORMAL_MIN_GREEN)
         self.elapsed_green = 0.0
         self.last_obs_elapsed = 0.0
         self.buffer_locked = True
@@ -100,6 +104,7 @@ class TrafficLightController:
         self.emergency_lane = None
         self.pending_emergency_lane = None
         self.emergency_exhausted_lanes = set()
+        self.last_emergency_lane_served: Optional[int] = None
         self.paused_normal_state: Optional[Dict] = None
 
         self.lane_stats: Dict[int, Dict] = {
@@ -158,42 +163,38 @@ class TrafficLightController:
             self.lane_stats[lane]['wait_time'] = 0.
 
     def _choose_normal_phase(self):
-        candidates = [i for i in range(self.num_lanes) if self.lane_available[i]]
-        if not candidates:
-            return self.active_phase
-        # A waiting movement cannot be starved by repeated DQN selections.
-        waiting = [i for i in candidates if self._phase_for_lane(i) != self.active_phase]
-        overdue = [i for i in waiting if self.lane_stats[i]['wait_time'] >= 60.]
-        if overdue:
-            return self._phase_for_lane(max(overdue, key=lambda i: self.lane_stats[i]['wait_time']))
-        occupied = [i for i in candidates if self.lane_stats[i]['vehicle_count'] > 0]
-        allowed = occupied or candidates
-        if self.dqn_ready:
-            try:
-                action = self.dqn.get_action(self._build_state(), training=False, allowed_actions=allowed)
-                if action in allowed:
-                    return self._phase_for_lane(action)
-            except Exception:
-                self.logger.exception('DQN decision failed; using volume-based fallback')
-        opposite = [i for i in allowed if self._phase_for_lane(i) != self.active_phase]
-        lane = max(opposite or allowed, key=lambda i: self.lane_stats[i]['weighted_count'])
-        return self._phase_for_lane(lane)
+        return self._opposite_phase(self.active_phase)
 
     def _detected_emergency_lane(self, current_time: Optional[float] = None) -> Optional[int]:
-        """Prioritize a lane from its first fresh emergency detection."""
+        """Prioritize the earliest confirmed, fresh emergency detection."""
         if current_time is None:
             current_time = time.time()
 
+        active = []
+        eligible = []
         for lane in range(self.num_lanes):
             first_seen = self.lane_stats[lane].get("emergency_first_seen")
             if (
-                self.lane_available[lane] and self.lane_stats[lane].get("emergency_flag", False)
+                self.lane_stats[lane].get("emergency_flag", False)
                 and first_seen is not None
-                and 0 <= current_time-self.lane_stats[lane]['emergency_last_seen'] <= 2.
-                and lane not in self.emergency_exhausted_lanes
+                and current_time - first_seen >= EMERGENCY_OBSERVATION_SECONDS
             ):
-                return lane
-        return None
+                active.append((first_seen, lane))
+                if lane not in self.emergency_exhausted_lanes:
+                    eligible.append((first_seen, lane))
+        if not eligible:
+            return None
+
+        active.sort()
+        eligible_lanes = {lane for _, lane in eligible}
+        active_lanes = [lane for _, lane in active]
+        if self.last_emergency_lane_served in active_lanes:
+            last_index = active_lanes.index(self.last_emergency_lane_served)
+            for offset in range(1, len(active_lanes) + 1):
+                lane = active_lanes[(last_index + offset) % len(active_lanes)]
+                if lane in eligible_lanes:
+                    return lane
+        return min(eligible)[1]
 
     def _pause_normal_phase(self, current_time: float) -> None:
         """Save the current synchronized phase so emergency priority can resume it."""
@@ -210,6 +211,22 @@ class TrafficLightController:
             "phase_remaining": remaining,
             "buffer_locked": self.buffer_locked,
             "lanes_served_this_cycle": list(self.lanes_served_this_cycle),
+        }
+
+    def _pause_next_normal_phase(self) -> None:
+        """Save the normal phase that would have started after an all-red interval."""
+        if self.paused_normal_state is not None:
+            return
+        phase = self._opposite_phase(self.active_phase)
+        lanes = list(PHASE_MAIN_LANES[phase])
+        self.paused_normal_state = {
+            "active_phase": phase,
+            "active_lane": lanes[0],
+            "active_main_lanes": lanes,
+            "current_phase": "green",
+            "phase_remaining": self._phase_green_duration(phase),
+            "buffer_locked": True,
+            "lanes_served_this_cycle": lanes[:],
         }
 
     def _resume_paused_normal_phase(self, current_time: float) -> Optional[Dict]:
@@ -252,13 +269,13 @@ class TrafficLightController:
         }
 
     def _finish_unpaused_emergency(self, current_time: float) -> Dict:
-        """Safely leave an emergency that started while no normal phase was paused."""
+        """Leave an emergency through all-red after its five-second yellow."""
         self.is_emergency_active = False
         self.emergency_lane = None
         self.pending_emergency_lane = None
-        self.current_phase = "yellow"
+        self.current_phase = "all_red"
         self.phase_start_time = current_time
-        self.phase_duration = float(YELLOW_TIME)
+        self.phase_duration = float(ALL_RED_TIME)
         self.buffer_locked = False
         return {
             "lane_id": self.active_lane,
@@ -266,7 +283,7 @@ class TrafficLightController:
             "secondary_lane": None,
             "active_direction": self.active_phase,
             "lane_signal_states": self.get_lane_signal_states(),
-            "phase": "yellow",
+            "phase": "all_red",
             "duration": self.phase_duration,
             "is_emergency": False,
             "mode": "emergency complete",
@@ -303,6 +320,38 @@ class TrafficLightController:
             "timestamp": datetime.now().isoformat(),
         }
 
+    def _start_emergency_handoff_warning(self, lane_id: int, current_time: float) -> Dict:
+        """Give the next queued emergency lane five seconds of yellow before green."""
+        completed_lane = self.emergency_lane
+        if completed_lane is not None:
+            self.emergency_exhausted_lanes.discard(completed_lane)
+        self.emergency_exhausted_lanes.discard(lane_id)
+
+        self.active_lane = lane_id
+        self.active_main_lanes = [lane_id]
+        self.active_phase = self._phase_for_lane(lane_id)
+        self.active_direction = self.active_phase
+        self.is_emergency_active = False
+        self.emergency_lane = None
+        self.pending_emergency_lane = lane_id
+        self.current_phase = "emergency_handoff_warning"
+        self.phase_start_time = current_time
+        self.phase_duration = EMERGENCY_HANDOFF_WARNING_SECONDS
+        self.buffer_locked = False
+        return {
+            "lane_id": lane_id,
+            "main_lanes": [lane_id],
+            "secondary_lane": None,
+            "active_direction": self.active_phase,
+            "lane_signal_states": self.get_lane_signal_states(),
+            "phase": self.current_phase,
+            "duration": self.phase_duration,
+            "is_emergency": False,
+            "pending_emergency_lane": lane_id,
+            "mode": "emergency handoff warning",
+            "timestamp": datetime.now().isoformat(),
+        }
+
     def _commit_green_phase(
         self,
         phase: str,
@@ -331,6 +380,7 @@ class TrafficLightController:
 
         self.current_phase = "green"
         self.phase_start_time = current_time
+        self._last_phase_timer_update = current_time
         self.phase_duration = duration
         self.elapsed_green = 0.0
         self.last_obs_elapsed = 0.0
@@ -341,6 +391,7 @@ class TrafficLightController:
         """Give the emergency lane two 10-second priority attempts, alone."""
         if hasattr(self.rule_controller, "release_emergency_lock"):
             self.rule_controller.release_emergency_lock(current_time)
+        self.last_emergency_lane_served = lane_id
         self.pending_emergency_lane = None
         self._commit_green_phase(
             self._phase_for_lane(lane_id),
@@ -360,6 +411,7 @@ class TrafficLightController:
         self.emergency_lane = None
         self.current_phase = "emergency_warning"
         self.phase_start_time = current_time
+        self._last_phase_timer_update = current_time
         self.phase_duration = float(YELLOW_TIME)
         self.buffer_locked = False
 
@@ -420,12 +472,10 @@ class TrafficLightController:
         }
 
     def get_lane_signal_state(self, lane_id: int, elapsed: Optional[float] = None) -> str:
-        if not self.lane_available[lane_id]:
-            return 'OFF'
         if elapsed is None:
             elapsed = self._phase_elapsed()
 
-        if self.current_phase in ("all_red", "emergency_all_red", "emergency_clear_all_red"):
+        if self.current_phase == "all_red":
             return "RED"
 
         if self.is_emergency_active:
@@ -434,7 +484,12 @@ class TrafficLightController:
             return "GREEN" if self.current_phase == "green" else "YELLOW"
 
         if self.current_phase == "emergency_warning":
+            if lane_id == self.pending_emergency_lane and lane_id in self.active_main_lanes:
+                return "GREEN"
             return "YELLOW" if lane_id in self.active_main_lanes else "RED"
+
+        if self.current_phase == "emergency_handoff_warning":
+            return "YELLOW" if lane_id == self.pending_emergency_lane else "RED"
 
         if self.current_phase == "emergency_clear_warning":
             return "YELLOW" if lane_id in self.active_main_lanes else "RED"
@@ -451,34 +506,93 @@ class TrafficLightController:
     def get_traffic_light_states(self) -> Dict[int, str]:
         return self.get_lane_signal_states()
 
+    def _red_countdown_after_emergency(self, lane_phase: str, emergency_time_remaining: float) -> float:
+        paused = self.paused_normal_state
+        if paused is not None:
+            if lane_phase == paused["active_phase"]:
+                return emergency_time_remaining
+            return (
+                emergency_time_remaining
+                + float(paused["phase_remaining"])
+                + float(YELLOW_TIME + ALL_RED_TIME)
+            )
+
+        emergency_lane = (
+            self.emergency_lane
+            if self.emergency_lane is not None
+            else self.pending_emergency_lane
+        )
+        emergency_phase = self._phase_for_lane(
+            emergency_lane if emergency_lane is not None else self.active_lane
+        )
+        next_phase = self._opposite_phase(emergency_phase)
+        wait = emergency_time_remaining + float(ALL_RED_TIME)
+        if lane_phase != next_phase:
+            wait += self._phase_green_duration(next_phase)
+            wait += float(YELLOW_TIME + ALL_RED_TIME)
+        return min(MAX_RED_DISPLAY_SECONDS, max(0.0, wait))
+
     def get_lane_time_remaining(self, lane_id: int) -> float:
-        if not self.lane_available[lane_id]:
-            return 0.
         elapsed = self._phase_elapsed()
         phase_remaining = max(0.0, self.phase_duration - elapsed)
         signal = self.get_lane_signal_state(lane_id, elapsed)
+        lane_phase = self._phase_for_lane(lane_id)
+
+        if self.current_phase == "emergency_warning":
+            if lane_id == self.pending_emergency_lane:
+                return (
+                    phase_remaining + EMERGENCY_PRIORITY_SECONDS
+                    if lane_id in self.active_main_lanes
+                    else phase_remaining
+                )
+            if lane_id in self.active_main_lanes:
+                return phase_remaining
+            return self._red_countdown_after_emergency(
+                lane_phase,
+                phase_remaining
+                + EMERGENCY_PRIORITY_SECONDS
+                + EMERGENCY_CLEAR_WARNING_SECONDS,
+            )
+
+        if self.current_phase == "green" and self.is_emergency_active:
+            if lane_id == self.emergency_lane:
+                return phase_remaining
+            return self._red_countdown_after_emergency(
+                lane_phase,
+                phase_remaining + EMERGENCY_CLEAR_WARNING_SECONDS,
+            )
+
+        if self.current_phase == "emergency_clear_warning":
+            if lane_id == self.emergency_lane:
+                return phase_remaining
+            return self._red_countdown_after_emergency(lane_phase, phase_remaining)
+
+        if self.current_phase == "emergency_handoff_warning":
+            if lane_id == self.pending_emergency_lane:
+                return phase_remaining
+            return self._red_countdown_after_emergency(
+                lane_phase,
+                phase_remaining
+                + EMERGENCY_PRIORITY_SECONDS
+                + EMERGENCY_CLEAR_WARNING_SECONDS,
+            )
 
         if signal in ("GREEN", "YELLOW"):
             return phase_remaining
 
         if self.current_phase == "green":
             wait = phase_remaining + float(YELLOW_TIME + ALL_RED_TIME)
-        elif self.current_phase == "emergency_warning":
-            if lane_id == self.pending_emergency_lane:
-                wait = phase_remaining
-            else:
-                wait = phase_remaining + EMERGENCY_PRIORITY_SECONDS
-        elif self.current_phase == "emergency_clear_warning":
-            wait = phase_remaining
         elif self.current_phase == "yellow":
             wait = phase_remaining + float(ALL_RED_TIME)
         elif self.current_phase == "all_red":
+            next_phase = self._opposite_phase(self.active_phase)
             wait = phase_remaining
+            if lane_phase != next_phase:
+                wait += self._phase_green_duration(next_phase)
+                wait += float(YELLOW_TIME + ALL_RED_TIME)
         else:
             wait = phase_remaining
 
-        # Red shows time to the next signal decision. DQN may choose a different
-        # movement then; do not add speculative live-count allocations here.
         return min(MAX_RED_DISPLAY_SECONDS, max(0.0, wait))
 
     def make_decision(self, all_lane_counts: List[int], current_time: Optional[float] = None) -> Dict:
@@ -487,6 +601,7 @@ class TrafficLightController:
 
         emergency_lane = self._detected_emergency_lane(current_time)
         if emergency_lane is not None:
+            self._pause_next_normal_phase()
             green_time = float(EMERGENCY_PRIORITY_SECONDS)
             self._commit_emergency_phase(emergency_lane, current_time)
             self.decisions_made += 1
@@ -522,17 +637,38 @@ class TrafficLightController:
         )
         self.last_rule_audit = audit
 
-        # Only the fresh-observation gate above can authorize emergency green.
-        # The legacy rule layer also sees cached detections at each timer tick.
-        is_emergency = False
-        next_phase = self._choose_normal_phase()
-        green_time = self._phase_green_duration(next_phase)
-        self._commit_green_phase(next_phase, current_time, False, None, green_time)
-        mode_info = "DQN phase selection / volume-based timing" if self.dqn_ready else "Volume-based fallback"
-        lane_count = sum(
-            all_lane_counts[lane] if lane < len(all_lane_counts) else 0
-            for lane in self.active_main_lanes
+        rule_label = audit.get("rule_fired", "dqn")
+        is_emergency = (
+            rule_action is not None
+            and rule_action != 4
+            and "emergency" in rule_label
         )
+        if is_emergency:
+            next_lane = int(rule_action)
+            if next_lane in self.emergency_exhausted_lanes:
+                if hasattr(self.rule_controller, "release_emergency_lock"):
+                    self.rule_controller.release_emergency_lock(current_time)
+                is_emergency = False
+            else:
+                green_time = float(EMERGENCY_PRIORITY_SECONDS)
+                self._pause_next_normal_phase()
+                self._commit_emergency_phase(next_lane, current_time)
+                mode_info = f"EMERGENCY:{rule_label}"
+                lane_count = (
+                    all_lane_counts[next_lane]
+                    if next_lane < len(all_lane_counts)
+                    else 0
+                )
+
+        if not is_emergency:
+            next_phase = self._opposite_phase(self.active_phase)
+            green_time = self._phase_green_duration(next_phase)
+            self._commit_green_phase(next_phase, current_time, False, None, green_time)
+            mode_info = "NS/EW alternating phase"
+            lane_count = sum(
+                all_lane_counts[lane] if lane < len(all_lane_counts) else 0
+                for lane in self.active_main_lanes
+            )
 
         self.decisions_made += 1
         self.lanes_served_this_cycle = list(self.active_main_lanes)
@@ -564,21 +700,58 @@ class TrafficLightController:
 
     def update_phase(self, all_lane_counts: Optional[List[int]] = None) -> Optional[Dict]:
         current_time = time.time()
-        if not any(self.lane_available):
-            self.current_phase = 'idle'
-            self.phase_duration = 0.
-            self.is_emergency_active = False
-            self.emergency_lane = self.pending_emergency_lane = None
-            self.paused_normal_state = None
-            return None
-        if self.current_phase == 'idle':
-            self.current_phase = 'all_red'
-            self.phase_start_time = current_time
-            self.phase_duration = float(ALL_RED_TIME)
         elapsed = current_time - self.phase_start_time
+        timer_interval = max(0.0, current_time - self._last_phase_timer_update)
+        self._last_phase_timer_update = current_time
+
+        if (
+            self.current_phase == "green"
+            and not self.is_emergency_active
+            and elapsed >= float(MIN_BUFFER_TIME)
+        ):
+            red_phase = self._opposite_phase(self.active_phase)
+            red_queue = sum(
+                self.lane_stats[lane].get("weighted_count", 0.0)
+                for lane in PHASE_MAIN_LANES[red_phase]
+            )
+            if red_queue >= RED_QUEUE_ACCELERATION_THRESHOLD:
+                remaining = self.phase_duration - elapsed
+                acceleration = min(
+                    timer_interval * RED_QUEUE_ACCELERATION_RATE,
+                    max(0.0, remaining - float(MIN_BUFFER_TIME)),
+                )
+                self.phase_start_time -= acceleration
+                elapsed += acceleration
+
         self.elapsed_green = elapsed
         self.buffer_locked = self.current_phase == "green" and elapsed < float(MIN_BUFFER_TIME)
         self.secondary_state = "OFF"
+
+        safety_overage = 15.0
+        if elapsed > self.phase_duration + safety_overage:
+            self.logger.warning(
+                "Phase '%s' stuck (%.1fs / limit %.1fs) - forcing recovery",
+                self.current_phase,
+                elapsed,
+                self.phase_duration,
+            )
+            self.is_emergency_active = False
+            self.pending_emergency_lane = None
+            self.paused_normal_state = None
+            if hasattr(self.rule_controller, "release_emergency_lock"):
+                self.rule_controller.release_emergency_lock(current_time)
+            next_phase = self._opposite_phase(self.active_phase)
+            self._commit_green_phase(next_phase, current_time)
+            return {
+                "lane_id": self.active_lane,
+                "main_lanes": list(self.active_main_lanes),
+                "secondary_lane": None,
+                "active_direction": self.active_phase,
+                "lane_signal_states": self.get_lane_signal_states(),
+                "phase": "green",
+                "mode": "safety_recovery",
+                "timestamp": datetime.now().isoformat(),
+            }
 
         if self.current_phase == "green":
             if self.is_emergency_active:
@@ -609,23 +782,43 @@ class TrafficLightController:
                     "timestamp": datetime.now().isoformat(),
                 }
 
-            lane_detections = [self.lane_stats[i].get("detections", []) for i in range(self.num_lanes)]
-            wait_times = [self.lane_stats[i].get("wait_time", 0.0) for i in range(self.num_lanes)]
-            rule_action, audit = self.rule_controller.step(
-                lane_detections=lane_detections,
-                wait_times=wait_times,
-                active_lane=self.active_lane,
-                elapsed_green=elapsed,
-                buffer_locked=self.buffer_locked,
-                is_green_phase=True,
-            )
-            self.last_rule_audit = audit
+            try:
+                lane_detections = [
+                    self.lane_stats[i].get("detections", [])
+                    for i in range(self.num_lanes)
+                ]
+                wait_times = [
+                    self.lane_stats[i].get("wait_time", 0.0)
+                    for i in range(self.num_lanes)
+                ]
+                rule_action, audit = self.rule_controller.step(
+                    lane_detections=lane_detections,
+                    wait_times=wait_times,
+                    active_lane=self.active_lane,
+                    elapsed_green=elapsed,
+                    buffer_locked=self.buffer_locked,
+                    is_green_phase=True,
+                )
+                self.last_rule_audit = audit
+            except Exception as rule_error:
+                self.logger.error(
+                    "rule_controller.step failed: %s", rule_error, exc_info=True
+                )
+                rule_action = 4
+                audit = {"rule_fired": "error_fallback"}
 
-            # Legacy emergency recommendations cannot bypass fresh observations
-            # or prevent an expired normal phase from reaching yellow.
+            if (
+                not self.is_emergency_active
+                and rule_action is not None
+                and rule_action != 4
+                and "emergency" in audit.get("rule_fired", "")
+                and int(rule_action) in self.emergency_exhausted_lanes
+                and hasattr(self.rule_controller, "release_emergency_lock")
+            ):
+                self.rule_controller.release_emergency_lock(current_time)
 
-            # Freeze the allocation for this green phase. Fresh counts and
-            # DQN decisions determine the next phase, never rewind this timer.
+            if not self.is_emergency_active and not self.buffer_locked:
+                self._phase_recalibrated = True
 
         if elapsed < self.phase_duration:
             return None
@@ -651,35 +844,30 @@ class TrafficLightController:
             }
 
         if self.current_phase == "emergency_warning":
-            self.current_phase = 'emergency_all_red'
-            self.phase_start_time = current_time
-            self.phase_duration = float(ALL_RED_TIME)
-            return {'phase': self.current_phase, 'duration': self.phase_duration,
-                    'lane_signal_states': self.get_lane_signal_states()}
-
-        if self.current_phase == 'emergency_all_red':
             emergency_lane = self.pending_emergency_lane
-            if (emergency_lane is None or emergency_lane in self.emergency_exhausted_lanes
-                    or not self.lane_stats[emergency_lane].get('emergency_flag', False)
-                    or self.lane_stats[emergency_lane].get('emergency_last_seen') is None
-                    or current_time-self.lane_stats[emergency_lane]['emergency_last_seen'] > 2.):
+            if (
+                emergency_lane is None
+                or emergency_lane in self.emergency_exhausted_lanes
+                or not self.lane_stats[emergency_lane].get("emergency_flag", False)
+            ):
+                emergency_lane = self._detected_emergency_lane(current_time)
+                if emergency_lane is not None:
+                    self._commit_emergency_phase(emergency_lane, current_time)
+                    return {
+                        "lane_id": self.active_lane,
+                        "main_lanes": list(self.active_main_lanes),
+                        "secondary_lane": None,
+                        "active_direction": self.active_phase,
+                        "lane_signal_states": self.get_lane_signal_states(),
+                        "phase": "green",
+                        "green_time": self.phase_duration,
+                        "is_emergency": True,
+                        "timestamp": datetime.now().isoformat(),
+                    }
                 resumed = self._resume_paused_normal_phase(current_time)
                 if resumed is not None:
                     return resumed
-                self.current_phase = "all_red"
-                self.phase_start_time = current_time
-                self.phase_duration = float(ALL_RED_TIME)
-                self.pending_emergency_lane = None
-                return {
-                    "lane_id": self.active_lane,
-                    "main_lanes": list(self.active_main_lanes),
-                    "secondary_lane": None,
-                    "active_direction": self.active_phase,
-                    "lane_signal_states": self.get_lane_signal_states(),
-                    "phase": "all_red",
-                    "duration": self.phase_duration,
-                    "timestamp": datetime.now().isoformat(),
-                }
+                return self._finish_unpaused_emergency(current_time)
 
             self._commit_emergency_phase(emergency_lane, current_time)
             return {
@@ -694,14 +882,45 @@ class TrafficLightController:
                 "timestamp": datetime.now().isoformat(),
             }
 
-        if self.current_phase == "emergency_clear_warning":
-            self.current_phase = 'emergency_clear_all_red'
-            self.phase_start_time = current_time
-            self.phase_duration = float(ALL_RED_TIME)
-            return {'phase': self.current_phase, 'duration': self.phase_duration,
-                    'lane_signal_states': self.get_lane_signal_states()}
+        if self.current_phase == "emergency_handoff_warning":
+            emergency_lane = self.pending_emergency_lane
+            if (
+                emergency_lane is not None
+                and self.lane_stats[emergency_lane].get("emergency_flag", False)
+                and emergency_lane not in self.emergency_exhausted_lanes
+            ):
+                self._commit_emergency_phase(emergency_lane, current_time)
+                return {
+                    "lane_id": self.active_lane,
+                    "main_lanes": list(self.active_main_lanes),
+                    "secondary_lane": None,
+                    "active_direction": self.active_phase,
+                    "lane_signal_states": self.get_lane_signal_states(),
+                    "phase": "green",
+                    "green_time": self.phase_duration,
+                    "is_emergency": True,
+                    "timestamp": datetime.now().isoformat(),
+                }
 
-        if self.current_phase == 'emergency_clear_all_red':
+            next_emergency_lane = self._detected_emergency_lane(current_time)
+            if next_emergency_lane is not None:
+                return self._start_emergency_handoff_warning(next_emergency_lane, current_time)
+            resumed = self._resume_paused_normal_phase(current_time)
+            if resumed is not None:
+                return resumed
+            return self._finish_unpaused_emergency(current_time)
+
+        if self.current_phase == "emergency_clear_warning":
+            next_emergency_lane = self._detected_emergency_lane(current_time)
+            if (
+                next_emergency_lane is None
+                and self.emergency_lane is not None
+                and self.lane_stats[self.emergency_lane].get("emergency_flag", False)
+            ):
+                self.emergency_exhausted_lanes.discard(self.emergency_lane)
+                next_emergency_lane = self._detected_emergency_lane(current_time)
+            if next_emergency_lane is not None:
+                return self._start_emergency_handoff_warning(next_emergency_lane, current_time)
             resumed = self._resume_paused_normal_phase(current_time)
             if resumed is not None:
                 return resumed
@@ -727,7 +946,26 @@ class TrafficLightController:
         if self.current_phase == "all_red":
             if all_lane_counts is None:
                 all_lane_counts = [self.lane_stats[i]["vehicle_count"] for i in range(self.num_lanes)]
-            return self.make_decision(all_lane_counts, current_time)
+            try:
+                return self.make_decision(all_lane_counts, current_time)
+            except Exception as decision_error:
+                self.logger.error(
+                    "make_decision failed: %s; forcing normal transition",
+                    decision_error,
+                    exc_info=True,
+                )
+                next_phase = self._opposite_phase(self.active_phase)
+                self._commit_green_phase(next_phase, current_time)
+                return {
+                    "lane_id": self.active_lane,
+                    "main_lanes": list(self.active_main_lanes),
+                    "secondary_lane": None,
+                    "active_direction": self.active_phase,
+                    "lane_signal_states": self.get_lane_signal_states(),
+                    "phase": "green",
+                    "mode": "error_recovery",
+                    "timestamp": datetime.now().isoformat(),
+                }
 
         return None
 

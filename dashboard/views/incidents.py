@@ -1,19 +1,20 @@
 """Incident triage, response actions, and a readable personnel audit trail."""
 import html
-from datetime import datetime, timezone
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QComboBox, QMessageBox
-from dashboard.views.pages import RecordsPage, TablePage, button, form
-from dashboard.views.widgets import LANE_NAMES
+from dashboard.views.pages import (
+    RecordsPage, TablePage, attachment_type_label, button, form,
+    lane_display_name, local_timestamp_label, model_detection_summary,
+)
 from dashboard.models.incident_workflow import REVIEWS, RESPONSES, normalize_incident
 
 
 class IncidentPage(RecordsPage):
     def __init__(self, db, controller, user, runner):
         super().__init__('incidents', db, controller, user, runner)
-        self.columns = [('detected_label', 'Detected (UTC)'), ('lane_name', 'Camera'), ('review_label', 'Review'),
+        self.columns = [('detected_label', 'Detected (local)'), ('lane_name', 'Camera'), ('review_label', 'Review'),
                         ('response_label', 'Response'), ('response_by_name', 'Handled by'),
-                        ('response_time_label', 'Last response (UTC)'), ('review_note', 'Review note')]
+                        ('response_time_label', 'Last response (local)'), ('review_note', 'Review note')]
         self.table.setColumnCount(len(self.columns))
         self.table.setHorizontalHeaderLabels([label for _, label in self.columns])
         self.table.setStyleSheet('QTableWidget { alternate-background-color: #18263a; }')
@@ -53,35 +54,24 @@ class IncidentPage(RecordsPage):
 
     @staticmethod
     def time_label(value):
-        if not value:
-            return ''
-        try:
-            instant = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
-            if instant.tzinfo:
-                instant = instant.astimezone(timezone.utc)
-            return instant.strftime('%Y-%m-%d %H:%M:%S')
-        except ValueError:
-            return str(value)
+        return '' if not value else local_timestamp_label(value)
 
     def display(self, rows):
         prepared = []
         for raw in rows or []:
             row = normalize_incident(raw)
-            lane = row.get('lane')
-            row['lane_name'] = LANE_NAMES[lane] if isinstance(lane, int) and 0 <= lane < 4 else str(lane)
+            row['lane_name'] = lane_display_name(row.get('lane'))
             row['review_label'] = REVIEWS.get(row['review_status'], row['review_status'])
             row['response_label'] = RESPONSES.get(row['response_status'], row['response_status'])
             row['detected_label'] = self.time_label(row.get('timestamp'))
             row['response_time_label'] = self.time_label(row.get('response_at'))
-            if row.get('_storage') == 'local':
-                row['lane_name'] += ' (local)'
             prepared.append(row)
         pending = sum(row['review_status'] == 'unreviewed' for row in prepared)
         active = sum(row['response_status'] != 'resolved' for row in prepared)
         self.summary.setText(f'{pending} unreviewed  /  {active} open')
         self.setup_notice.setVisible(any(not row.get('_workflow_ready', True) and not row.get('_cached') for row in prepared))
         TablePage.display(self, prepared)
-        self.status.setText(f'{len(prepared)} records loaded • All action times are UTC • Local records stay on this computer')
+        self.status.setText(f'{len(prepared)} records loaded • Times shown in local time')
 
     def include_row(self, row):
         review = self.review_filter.currentData() if hasattr(self, 'review_filter') else ''
@@ -182,19 +172,26 @@ class IncidentPage(RecordsPage):
         self.run(perform, complete)
         self.update_actions()
 
-    def record_document(self, row):
+    def record_document(self, row, attachments=None):
+        attachments = attachments if attachments is not None else RecordsPage._record_attachments(row)
         esc = lambda value: html.escape(str(value or '—'))
-        fields = [('Camera', row.get('lane_name')), ('Detected', row.get('timestamp')),
+        detection = model_detection_summary(row, attachments) or 'Incident detected by the Model'
+        fields = [('Camera', row.get('lane_name')),
+                  ('Detected (local)', IncidentPage.time_label(row.get('timestamp'))),
+                  ('Model detection', detection),
+                  ('Attachment type', attachment_type_label(attachments)),
+                  ('Detection description', row.get('description')),
                   ('Review', row.get('review_label')), ('Response', row.get('response_label')),
-                  ('Detection description', row.get('description')), ('Reviewed by', row.get('reviewed_by_name')),
-                  ('Reviewed at (UTC)', row.get('reviewed_at')), ('Review note', row.get('review_note')),
-                  ('Last handled by', row.get('response_by_name')), ('Last response (UTC)', row.get('response_at')),
-                  ('Response note', row.get('response_note')),
-                  ('Storage', 'This computer only' if row.get('_storage') == 'local' else 'Database')]
+                  ('Reviewed by', row.get('reviewed_by_name')),
+                  ('Reviewed at (local)', IncidentPage.time_label(row.get('reviewed_at'))),
+                  ('Review note', row.get('review_note')),
+                  ('Last handled by', row.get('response_by_name')),
+                  ('Last response (local)', IncidentPage.time_label(row.get('response_at'))),
+                  ('Response note', row.get('response_note'))]
         document = '<h1>Optiflow incident</h1>' + ''.join(f'<p><b>{label}:</b> {esc(value)}</p>' for label, value in fields)
-        document += '<h2>Activity history (UTC)</h2>'
+        document += '<h2>Activity history (local)</h2>'
         for entry in row.get('workflow_history', []):
-            document += (f'<p><b>{esc(entry.get("at"))} — {esc(entry.get("actor_name"))}</b><br>'
+            document += (f'<p><b>{esc(IncidentPage.time_label(entry.get("at")))} — {esc(entry.get("actor_name"))}</b><br>'
                 f'Review: {esc(REVIEWS.get(entry.get("review_from")))} → {esc(REVIEWS.get(entry.get("review_to")))}<br>'
                 f'Response: {esc(RESPONSES.get(entry.get("response_from")))} → {esc(RESPONSES.get(entry.get("response_to")))}<br>'
                 f'{esc(entry.get("note"))}</p>')

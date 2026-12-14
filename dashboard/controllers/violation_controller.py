@@ -17,13 +17,17 @@ class ViolationController:
         from dashboard.utils.paths import get_data_path
         return get_data_path(*parts)
 
-    def save_violation(self, lane, violation_type="Red Light Violation", frame=None):
+    def save_violation(self, lane, violation_type="Red Light Violation", frame=None,
+                       vehicle_type=None):
         """Save locally now; a database outage must not delay the event log."""
         import cv2
         import os
         from datetime import datetime
 
-        vehicle_id = None  # UUID column: untracked vehicles have no database ID.
+        if ('jaywalk' in violation_type.casefold()
+                or 'pedestrian' in violation_type.casefold()):
+            vehicle_type = 'person'
+        vehicle_id = None
         images = encode_evidence(frame)
         image_url = None
 
@@ -40,13 +44,21 @@ class ViolationController:
             except Exception as e:
                 print(f"Error saving violation screenshot: {e}")
 
-        saved = self._save_to_local_fallback(lane, violation_type, vehicle_id, image_url, images)
-        self._upload_violation(saved['violation_id'], lane, violation_type, vehicle_id, image_url)
+        saved = self._save_to_local_fallback(
+            lane, violation_type, vehicle_id, image_url, images, vehicle_type
+        )
+        self._upload_violation(
+            saved['violation_id'], lane, violation_type, vehicle_id, image_url,
+            vehicle_type,
+        )
         return saved['violation_id']
 
     @run_in_background
-    def _upload_violation(self, local_id, lane, violation_type, vehicle_id, image_url):
+    def _upload_violation(self, local_id, lane, violation_type, vehicle_id,
+                          image_url, vehicle_type=None):
         try:
+            if vehicle_type and vehicle_type != 'person':
+                vehicle_id = self.db.save_vehicle(vehicle_type, lane)
             result = self.db.save_violation(vehicle_id, lane, violation_type, source="SYSTEM", image_url=image_url)
             if result:
                 if image_url:
@@ -79,11 +91,24 @@ class ViolationController:
             except Exception:
                 pass
 
+        vehicle_ids = [row.get('vehicle_id') for row in logs if row.get('vehicle_id')]
+        load_vehicle_types = getattr(self.db, 'get_vehicle_types', None) if self.db else None
+        if vehicle_ids and callable(load_vehicle_types):
+            vehicle_types = load_vehicle_types(vehicle_ids)
+            if isinstance(vehicle_types, dict):
+                for row in logs:
+                    vehicle_type = vehicle_types.get(str(row.get('vehicle_id')))
+                    if vehicle_type:
+                        row['vehicle_type'] = vehicle_type
+
         remote_ids = {row['violation_id'] for row in logs if row.get('violation_id')}
         for row in self._get_local_logs():
             uploaded = row.get('_remote_id')
             if uploaded in remote_ids:
-                merge_cached_evidence(next(item for item in logs if item.get('violation_id') == uploaded), row)
+                remote = next(item for item in logs if item.get('violation_id') == uploaded)
+                merge_cached_evidence(remote, row)
+                if row.get('vehicle_type') and not remote.get('vehicle_type'):
+                    remote['vehicle_type'] = row['vehicle_type']
             else:
                 logs.append(dict(row, _local_id=row.get('violation_id'),
                                  violation_id=uploaded or row.get('violation_id')))
@@ -133,7 +158,8 @@ class ViolationController:
             return self.db.clear_violations()
         return True
 
-    def _save_to_local_fallback(self, lane, v_type, v_id, image_url=None, images=None):
+    def _save_to_local_fallback(self, lane, v_type, v_id, image_url=None, images=None,
+                                vehicle_type=None):
         from datetime import datetime, timezone
 
         new_log = {
@@ -145,6 +171,8 @@ class ViolationController:
             "image_url": image_url,
             "images": images or []
         }
+        if vehicle_type:
+            new_log['vehicle_type'] = vehicle_type
 
         return self.local_records.append(new_log)
 

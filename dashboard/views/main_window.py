@@ -334,6 +334,9 @@ class DashboardWindow(QMainWindow):
         self.phase.setText(phase)
         self.status.setText(f'{engine}  |  {ai}  |  {self.controller.store.accident_status}')
         page = self.stack.currentWidget()
+        traffic_page = self.pages.get('traffic_reports')
+        if traffic_page is not page:
+            traffic_page.update_live(lanes)
         if hasattr(page, 'update_live'):
             page.update_live(lanes)
 

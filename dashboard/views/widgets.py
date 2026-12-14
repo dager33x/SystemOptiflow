@@ -73,6 +73,13 @@ class VideoCanvas(QWidget):
         self._evidence_frame = QImage()
 
     def present(self, lane, now, show_boxes):
+        previous_visual_state = (
+            self.token,
+            self.signal,
+            self.stop_line,
+            self.message,
+            self.detections,
+        )
         self.stop_line = lane.stop_line if lane.source != 'simulation' else None
         self.signal = lane.signal
         packet = lane.frame
@@ -105,28 +112,33 @@ class VideoCanvas(QWidget):
                 self.token = token
                 self.frame_updates += 1
             self.detections = self.live_detections + self.evidence_detections
-        self.update()
+        current_visual_state = (
+            self.token,
+            self.signal,
+            self.stop_line,
+            self.message,
+            self.detections,
+        )
+        if current_visual_state != previous_visual_state:
+            self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        painter.fillRect(self.rect(), QColor('#000000'))
+        painter.fillRect(self.rect(), QColor('#131e2d'))
         if self.image.isNull():
             painter.setPen(QColor('#93a5bb'))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.message)
             return
-        # Fit every source into the existing viewport. Webcams are often 4:3;
-        # cropping them to fill a wide card hides the road and stop line.
-        # The same transform keeps detections aligned with the full frame.
-        scale = min(self.width() / self.image.width(), self.height() / self.image.height())
-        width, height = self.image.width() * scale, self.image.height() * scale
-        x, y = (self.width() - width) / 2, (self.height() - height) / 2
-        painter.drawImage(QRectF(x, y, width, height), self.image)
+        # Fill the panel edge-to-edge; scale overlays with the same transform.
+        scale_x = self.width() / self.image.width()
+        scale_y = self.height() / self.image.height()
+        painter.drawImage(self.rect(), self.image)
         if self.stop_line is not None:
             line = self.stop_line
             first, second = line.endpoints((self.image.height(), self.image.width()))
-            lx, ly = x + first[0]*scale, y + first[1]*scale
-            rx, ry = x + second[0]*scale, y + second[1]*scale
+            lx, ly = first[0]*scale_x, first[1]*scale_y
+            rx, ry = second[0]*scale_x, second[1]*scale_y
             color = QColor(COLORS.get(self.signal, '#ff3238'))
             painter.setPen(QPen(QColor('#070d15'), 6))
             painter.drawLine(int(lx), int(ly), int(rx), int(ry))
@@ -157,10 +169,10 @@ class VideoCanvas(QWidget):
                 painter.setPen(color)
                 painter.drawText(int(label_x+6), int(label_y+metrics.ascent()+3), label)
         painter.save()
-        self._draw_boxes(painter, self.live_detections, x, y, scale)
+        self._draw_boxes(painter, self.live_detections, scale_x, scale_y)
         painter.restore()
 
-    def _draw_boxes(self, painter, detections, x, y, scale, bounds=None):
+    def _draw_boxes(self, painter, detections, scale_x, scale_y, bounds=None):
         bounds = QRectF(self.rect()) if bounds is None else bounds
         for det in detections:
             accident = det['class_name'] == 'possible_accident'
@@ -169,15 +181,16 @@ class VideoCanvas(QWidget):
             painter.setPen(QPen(QColor('#ffb347' if accident else '#ff555b' if violation else
                                       '#5daaff' if emergency else '#34d399'), 2))
             x1, y1, x2, y2 = det['bbox']
-            painter.drawRect(QRectF(x + x1 * scale, y + y1 * scale, (x2-x1)*scale, (y2-y1)*scale))
+            painter.drawRect(QRectF(x1*scale_x, y1*scale_y,
+                                    (x2-x1)*scale_x, (y2-y1)*scale_y))
             name = ('Accident' if accident else 'Possible jaywalking' if violation else
                     'Emergency vehicle' if emergency else det['class_name'])
             label = f'{name} {det.get("confidence", 0):.0%}'
             metrics = painter.fontMetrics()
             label = metrics.elidedText(label, Qt.TextElideMode.ElideRight, max(1, int(bounds.width()-12)))
             label_width = metrics.horizontalAdvance(label)+8
-            label_x = max(bounds.left()+2, min(x+x1*scale, bounds.right()-label_width-2))
-            label_y = max(bounds.top()+2, min(y+y1*scale-metrics.height()-6, bounds.bottom()-metrics.height()-6))
+            label_x = max(bounds.left()+2, min(x1*scale_x, bounds.right()-label_width-2))
+            label_y = max(bounds.top()+2, min(y1*scale_y-metrics.height()-6, bounds.bottom()-metrics.height()-6))
             painter.fillRect(QRectF(label_x, label_y, label_width, metrics.height()+4), QColor('#070d15'))
             painter.drawText(int(label_x+4), int(label_y+metrics.ascent()+2), label)
 
@@ -210,6 +223,7 @@ class CameraCard(QFrame):
     def __init__(self, lane_id, density):
         super().__init__()
         self.lane_id = lane_id
+        self._presented_signal = None
         self.setObjectName('card')
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 10)
@@ -275,6 +289,7 @@ class CameraCard(QFrame):
         signal_column.addWidget(label)
         self.count = QLabel('0 vehicles')
         self.count.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.count.setStyleSheet('font-size: 24px; font-weight: 700;')
         signal_column.addWidget(self.count)
         self.signal_text = QLabel('RED')
         self.signal_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -411,17 +426,24 @@ class CameraCard(QFrame):
 
     def present(self, lane, now, show_boxes):
         self.canvas.present(lane, now, show_boxes)
-        self.badge.setText(lane.signal)
-        self.badge.setStyleSheet(f'color: {COLORS[lane.signal]}; font-weight: 700;')
-        self.lamp.signal = lane.signal
-        self.lamp.update()
-        self.timer.setText('—' if lane.signal == 'OFF' else f'{max(0, math.ceil(lane.remaining))}s')
-        self.count.setText(str(count_queue_vehicles(active_detections(lane, now))))
-        self.count.setStyleSheet('font-size: 24px; font-weight: 700;')
-        self.timer.setStyleSheet(f'color: {COLORS[lane.signal]}; font: 700 22px "Consolas";')
-        self.signal_text.setText(lane.signal)
-        self.signal_text.setStyleSheet(f'color: {COLORS[lane.signal]}; font-weight: 700;')
-        self.badge.setStyleSheet(f'color: {COLORS[lane.signal]}; background: #101e24; border-radius: 7px; padding: 6px 16px; font-weight: 700;')
+        if lane.signal != self._presented_signal:
+            self._presented_signal = lane.signal
+            self.badge.setText(lane.signal)
+            self.badge.setStyleSheet(
+                f'color: {COLORS[lane.signal]}; background: #101e24; border-radius: 7px; '
+                'padding: 6px 16px; font-weight: 700;'
+            )
+            self.lamp.signal = lane.signal
+            self.lamp.update()
+            self.timer.setStyleSheet(f'color: {COLORS[lane.signal]}; font: 700 22px "Consolas";')
+            self.signal_text.setText(lane.signal)
+            self.signal_text.setStyleSheet(f'color: {COLORS[lane.signal]}; font-weight: 700;')
+        remaining_text = f'{max(0, math.ceil(lane.remaining))}s' if lane.remaining > 0 else '—'
+        if remaining_text != self.timer.text():
+            self.timer.setText(remaining_text)
+        vehicle_count = str(count_queue_vehicles(active_detections(lane, now)))
+        if vehicle_count != self.count.text():
+            self.count.setText(vehicle_count)
         if now - self._fps_start >= 1:
             self.fps = (self.canvas.frame_updates - self._fps_frames) / (now - self._fps_start)
             self._fps_start, self._fps_frames = now, self.canvas.frame_updates
@@ -441,7 +463,9 @@ class CameraCard(QFrame):
             detail = (f'Live boxes • model {age:.1f}s ago{rate}' if live else
                       f'AI {age:.1f}s ago{rate}' if now-lane.result.completed_at <= 2 else
                       'Waiting for a fresh vehicle detection')
-        self.telemetry.setText(f'{lane.status}  •  {self.fps:.0f} display FPS  •  {detail}')
+        telemetry = f'{lane.status}  •  {self.fps:.0f} display FPS  •  {detail}'
+        if telemetry != self.telemetry.text():
+            self.telemetry.setText(telemetry)
         specialist = lane.accident_result
         if lane.source in ('off', 'simulation'):
             self.specialist_status.setText('Simulation only' if lane.source == 'simulation' else 'Accident / emergency: camera off')

@@ -140,7 +140,25 @@ class TrafficDB:
         except Exception as e:
             self.logger.error(f"Error fetching violations: {e}")
             return []
-            
+
+    def get_vehicle_types(self, vehicle_ids: List[str]) -> Dict[str, str]:
+        """Fetch stored classes for vehicles referenced by violation records."""
+        if not self.is_connected() or not vehicle_ids:
+            return {}
+        try:
+            response = self.supabase.table("vehicles")\
+                .select("vehicle_id, vehicle_type")\
+                .in_("vehicle_id", list(set(vehicle_ids)))\
+                .execute()
+            return {
+                str(row["vehicle_id"]): row["vehicle_type"]
+                for row in response.data or []
+                if row.get("vehicle_id") and row.get("vehicle_type")
+            }
+        except Exception as error:
+            self.logger.error(f"Error fetching vehicle types: {error}")
+            return {}
+
     def clear_violations(self) -> bool:
         """Clear all violations from the database"""
         if not self.is_connected():
@@ -264,6 +282,12 @@ class TrafficDB:
     
     # Issue Reporting
     _REPORT_IMAGES_MARKER = '\n\n[Optiflow report images v1]\n'
+    _REPORT_ATTACHMENT_PREFIXES = (
+        'data:image/jpeg;base64,',
+        'data:image/png;base64,',
+        'data:image/webp;base64,',
+        'data:application/pdf;base64,',
+    )
 
     @classmethod
     def _decode_report_images(cls, row):
@@ -277,7 +301,7 @@ class TrafficDB:
                 if isinstance(images, list) and all(
                         isinstance(item, dict) and isinstance(item.get('name'), str)
                         and isinstance(item.get('data'), str)
-                        and item['data'].startswith('data:image/jpeg;base64,') for item in images):
+                        and item['data'].startswith(cls._REPORT_ATTACHMENT_PREFIXES) for item in images):
                     row['description'] = text
                     if not row.get('images'):
                         row['images'] = images

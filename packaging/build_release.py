@@ -66,10 +66,38 @@ def main():
         for path in sorted(bundle.rglob('*')):
             if path.is_file():
                 zipped.write(path, path.relative_to(dist))
-    with archive.open('rb') as stream:
-        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-    (dist / 'SHA256SUMS.txt').write_text(f'{digest}  {archive.name}\n', encoding='utf-8')
-    print(json.dumps({'archive': str(archive), 'size_mb': round(archive.stat().st_size / 2**20, 1), 'sha256': digest}))
+
+    compiler = os.environ.get('INNO_SETUP_COMPILER') or shutil.which('ISCC.exe')
+    if not compiler:
+        candidates = (
+            Path(os.environ.get('ProgramFiles(x86)', 'C:/Program Files (x86)')) / 'Inno Setup 6/ISCC.exe',
+            Path(os.environ.get('ProgramFiles', 'C:/Program Files')) / 'Inno Setup 6/ISCC.exe',
+            Path(os.environ.get('LOCALAPPDATA', '')) / 'Programs/Inno Setup 6/ISCC.exe',
+        )
+        compiler = next((str(path) for path in candidates if path.is_file()), None)
+    if not compiler or not Path(compiler).is_file():
+        raise FileNotFoundError(
+            'Inno Setup 6 compiler not found. Install Inno Setup 6 or set INNO_SETUP_COMPILER.'
+        )
+    subprocess.run([compiler, '/Qp', str(ROOT / 'packaging' / 'Optiflow.iss')],
+                   cwd=ROOT, check=True)
+
+    installer = dist / 'Optiflow-3.0-Setup.exe'
+    if not installer.is_file():
+        raise FileNotFoundError(f'Inno Setup did not create the installer: {installer}')
+    checksums = []
+    for path in (archive, installer):
+        with path.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        checksums.append(f'{digest}  {path.name}')
+    (dist / 'SHA256SUMS.txt').write_text('\n'.join(checksums) + '\n', encoding='utf-8')
+    print(json.dumps({
+        'archive': str(archive),
+        'archive_size_mb': round(archive.stat().st_size / 2**20, 1),
+        'installer': str(installer),
+        'installer_size_mb': round(installer.stat().st_size / 2**20, 1),
+        'checksums': checksums,
+    }))
 
 
 if __name__ == '__main__':

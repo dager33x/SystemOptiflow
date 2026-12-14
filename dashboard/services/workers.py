@@ -332,6 +332,7 @@ class DashboardWorkers:
             controller.set_screenshot_callback(lambda lane_id, frame:
                 self.recorder.rule_violation(lane_id, self.store.snapshot()[lane_id]) if self.recorder else None)
             previous = time.monotonic()
+            last_phase_update = previous - 1.0
             while not self.stop_event.is_set():
                 now = time.monotonic()
                 dt, previous = now - previous, now
@@ -363,7 +364,11 @@ class DashboardWorkers:
                     controller.lane_stats[i]['wait_time'] = (0.0 if not available or controller.get_lane_signal_state(i) == 'GREEN'
                                                             else previous_wait + dt)
                 counts = [controller.lane_stats[i]['vehicle_count'] for i in range(4)]
-                controller.update_phase(counts)
+                # Match the controller cadence used by the reference app.
+                # Publish signal state and countdown more frequently below.
+                if now - last_phase_update >= 1.0:
+                    controller.update_phase(counts)
+                    last_phase_update = now
                 self.store.publish_signals(controller.get_lane_signal_states(),
                     {i: controller.get_lane_time_remaining(i) for i in range(4)}, counts)
                 self.store.set_status(engine=f'Traffic controller online • {self.dqn_status}',
