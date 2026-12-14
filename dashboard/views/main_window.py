@@ -309,11 +309,6 @@ class DashboardWindow(QMainWindow):
     def refresh(self):
         notifications = self.controller.store.drain_notifications()
         self.notifications.receive(notifications)
-        # Local persistence finishes before the event is announced. Refresh an
-        # already-open log page so the operator need not leave and reopen it.
-        current_page = self.stack.currentWidget()
-        if notifications and hasattr(current_page, 'refresh_local'):
-            current_page.refresh_local()
         lanes = self.controller.store.snapshot()
         # Notifications/log refresh can take time while capture keeps running.
         # Timestamp the acquired snapshot, not the start of the UI callback.
